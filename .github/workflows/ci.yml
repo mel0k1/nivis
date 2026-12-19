@@ -43,6 +43,7 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: nightly-2026-12-18
+          components: clippy
           targets: x86_64-unknown-none
 
       - name: Cache build artifacts
