@@ -7,14 +7,14 @@ on:
   workflow_dispatch:
 
 jobs:
-  check:
-    name: fmt / clippy / build / test
+  host:
+    name: fmt / clippy / host tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@nightly
         with:
           components: clippy, rustfmt
 
@@ -24,11 +24,51 @@ jobs:
       - name: Format
         run: cargo fmt --all -- --check
 
-      - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (host crates)
+        run: cargo clippy --workspace --all-targets --exclude nivis-kernel -- -D warnings
 
-      - name: Build
-        run: cargo build --workspace --all-targets
+      - name: Host tests
+        run: cargo test --workspace --exclude nivis-kernel
 
-      - name: Test
-        run: cargo test --workspace
+  kernel:
+    name: build image / qemu ktest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-none
+
+      - name: Cache build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy (kernel)
+        run: cargo clippy -p nivis-kernel --target x86_64-unknown-none -- -D warnings
+
+      - name: Build kernel
+        run: cargo build --release --target x86_64-unknown-none
+
+      - name: Build ISO images
+        run: |
+          ./scripts/get-limine.sh
+          ./scripts/mkiso.sh release
+          ./scripts/mkiso.sh release boot/limine-ktest.conf
+
+      - name: Boot in QEMU (ktest)
+        run: |
+          qemu-system-x86_64 -M pc -m 1G \
+            -cdrom build/nivis.iso \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+            -nographic -no-reboot > serial.log
+          status=$?
+          cat serial.log
+          test "$status" -eq 33
+          grep -q "ktest: 6/6 PASS" serial.log
+
+      - name: Upload ISO
+        uses: actions/upload-artifact@v4
+        with:
+          name: nivis-iso
+          path: build/nivis.iso
