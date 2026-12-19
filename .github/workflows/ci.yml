@@ -65,14 +65,15 @@ jobs:
           ./scripts/mkiso.sh release boot/limine-ktest.conf
 
       - name: Boot in QEMU (ktest)
+        # isa-debug-exit ends QEMU with an odd status: 33 green, 35 red.
+        # The non-zero exit must be caught explicitly, bash -e is in effect.
         run: |
           qemu-system-x86_64 -M pc -m 1G \
             -cdrom build/nivis.iso \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-            -nographic -no-reboot > serial.log
-          status=$?
+            -nographic -no-reboot > serial.log || status=$?
           cat serial.log
-          test "$status" -eq 33
+          test "${status:-1}" -eq 33
           grep -q "ktest: 6/6 PASS" serial.log
 
       - name: Upload ISO
