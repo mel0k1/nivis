@@ -9,18 +9,23 @@
 //! 3. The frame stays small: new features grow into rays, not here.
 //!
 //! Phase 1 hardware-facing modules: port I/O, serial console, CPU control,
-//! address newtypes and framebuffer drawing.
+//! address newtypes and framebuffer drawing. Phase 2 adds the checked
+//! higher-half window over physical memory (`phys`) and the boot spinlock
+//! (`sync`).
 
 mod addr;
 mod cpu;
 mod fbcon;
 mod font8x8;
+mod phys;
 mod port;
 mod serial;
+pub mod sync;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
 pub use cpu::{halt, qemu_exit};
 pub use fbcon::{ChannelMask, Screen};
+pub use phys::{phys_slice, phys_slice_mut};
 pub use serial::Serial;
 
 /// Result type for calls that cross the frame boundary.
