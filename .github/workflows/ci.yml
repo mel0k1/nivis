@@ -55,6 +55,9 @@ jobs:
       - name: Build kernel
         run: cargo build --release --target x86_64-unknown-none
 
+      - name: Install system packages
+        run: sudo apt-get update && sudo apt-get install -y xorriso qemu-system-x86
+
       - name: Build ISO images
         run: |
           ./scripts/get-limine.sh
