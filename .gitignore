@@ -12,3 +12,6 @@ serial.log
 # Editors
 .idea/
 .vscode/
+
+# Accidental host test binaries
+core
