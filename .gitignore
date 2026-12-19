@@ -1,0 +1,10 @@
+# Rust
+/target
+
+# Build artifacts for bootable images
+*.img
+*.iso
+
+# Editors
+.idea/
+.vscode/

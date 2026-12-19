@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/nivis-core", "crates/nivis-abi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/mel0k1/nivis"
+authors = ["mel0k1"]
