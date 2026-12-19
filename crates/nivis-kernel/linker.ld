@@ -41,6 +41,10 @@ SECTIONS
     } :data
     . = ALIGN(4096);
 
+    /* One past the last image byte; the kernel subtracts the virtual
+       base from this to get its own physical size. */
+    __kernel_virt_end = .;
+
     /DISCARD/ : {
         *(.eh_frame*)
         *(.note .note.*)

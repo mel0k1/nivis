@@ -17,19 +17,26 @@ mod banner;
 mod klog;
 mod ktest;
 mod panic;
+mod pmem;
 
 use banner::BootInfo;
 use limine::{
     BaseRevision, RequestsEndMarker, RequestsStartMarker,
     request::{
-        BootloaderInfoRequest, ExecutableCmdlineRequest, FirmwareTypeRequest, FramebufferRequest,
-        HhdmRequest, MemmapRequest, StackSizeRequest,
+        BootloaderInfoRequest, ExecutableAddressRequest, ExecutableCmdlineRequest,
+        FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest,
     },
 };
 use nivis_core::{
     VERSION,
     frame::{ChannelMask, Screen, Serial, halt},
 };
+
+// End of the kernel image in the virtual address space; the linker
+// script places it just past `.bss`.
+unsafe extern "C" {
+    static __kernel_virt_end: u8;
+}
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -65,6 +72,10 @@ static HHDM: HhdmRequest = HhdmRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
+static EXEC_ADDR: ExecutableAddressRequest = ExecutableAddressRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
 static STACK_SIZE: StackSizeRequest = StackSizeRequest::new(65536);
 
 #[used]
@@ -86,6 +97,22 @@ extern "C" fn _start() -> ! {
     }
 
     let info = collect_boot_info();
+
+    // Physical allocator up before anything wants a frame. The kernel
+    // image range comes from the boot protocol plus the linker symbol.
+    let kernel_range = EXEC_ADDR.response().map(|resp| {
+        let image_size = (&raw const __kernel_virt_end as u64) - resp.virtual_base;
+        pmem::PhysRange {
+            base: resp.physical_base,
+            len: image_size,
+        }
+    });
+    pmem::init(
+        MEMMAP.response().map(|resp| resp.entries()).unwrap_or(&[]),
+        info.hhdm_offset,
+        kernel_range,
+    );
+
     banner::print_serial(&info);
     banner::draw_screen(&info);
 
@@ -126,7 +153,9 @@ fn collect_boot_info() -> BootInfo {
             resp.entries()
                 .iter()
                 .filter(|entry| entry.type_ == limine::memmap::MEMMAP_USABLE)
-                .map(|entry| entry.base + entry.length)
+                // Lengths only: the old base+length sum counted the
+                // start of every range as memory it owns.
+                .map(|entry| entry.length)
                 .sum::<u64>()
                 / (1024 * 1024)
         })
