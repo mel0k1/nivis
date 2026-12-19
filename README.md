@@ -12,6 +12,8 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 [![Rust](https://img.shields.io/badge/rust-stable-orange.svg)](https://www.rust-lang.org)
 [![ABI](https://img.shields.io/badge/ABI-linux--x86_64-blueviolet.svg)](ROADMAP.md)
 
+🇷🇺 Русский | 🇬🇧 [English](README_EN.md)
+
 </div>
 
 ## Что это
@@ -72,17 +74,21 @@ TCB (trusted computing base) - объём кода, чья ошибка спос
 
 ## Статус
 
-Проект на старте, и мы говорим об этом прямо.
+Фаза 1 роадмапа закрыта: ядро грузится и печатает баннер.
 
-- Готово: скелет workspace с крейтами nivis-core и nivis-abi, CI на fmt/clippy/build/test, документация, политика размещения лучей в коде.
-- Не готово: ядро пока не грузится. Системных вызовов нет. ELF не запускается.
-- Следующий рубеж: фаза 1 роадмапа - баннер ядра из QEMU.
+- Готово: boot через Limine (long mode, higher-half, framebuffer и memory map приходят из протокола, таблицы руками не пишем), serial-консоль на 16550, попиксельная отрисовка снежинки и текста через встроенный шрифт 8x8, каркас ktest с детерминированным выходом из QEMU, обработчик паники. CI гоняет fmt, clippy, юнит-тесты и загрузочный прогон ядра.
+- Не готово: системных вызовов нет, ELF не запускается, планировщика нет. Это фазы 2-4.
+- Следующий рубеж: физический аллокатор памяти поверх memory map от Limine.
+
+![баннер nivis в QEMU](assets/banner-qemu.png)
+
+Снежинку и текст рисует само ядро: Limine даёт линейный framebuffer 1280x800x32, дальше только Rust.
 
 Дробить обещания не хочется, поэтому план прописан фазами с проверяемыми критериями готовности: [ROADMAP.md](ROADMAP.md).
 
-## Сборка
+## Сборка и запуск
 
-Нужен Rust со стабильным тулчейном.
+Нужен Rust. Версия тулчейна пинится в rust-toolchain.toml, rustup скачает её сам при первом вызове cargo.
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
@@ -91,25 +97,36 @@ cargo build
 cargo test
 ```
 
-Пока это обычный Rust-воркспейс: собирается на хосте, тесты гоняются без эмулятора. QEMU появится вместе с фазой 1.
+Хост-проверки (юнит-тесты кадровых структур) идут без эмулятора. Ядро собирается отдельно, под freestanding-таргет x86_64-unknown-none. Для загрузочного образа добавьте пакеты qemu-system-x86 и xorriso:
+
+```bash
+make run    # ядро, ISO с Limine, QEMU: баннер на экране и в serial-консоли
+make ktest  # тот же boot с прогоном ktest: 6 проверок, код выхода 33 или 35
+```
+
+Выход из QEMU: Ctrl-A, затем X.
 
 ## Структура репозитория
 
 ```
 nivis/
 ├── crates/
-│   ├── nivis-core/   # кадр и политика размещения лучей
-│   └── nivis-abi/    # номера syscall и errno из Linux ABI
+│   ├── nivis-core/    # кадр: serial, framebuffer, адреса; политика лучей
+│   ├── nivis-abi/     # номера syscall и errno из Linux ABI
+│   └── nivis-kernel/  # бинарник ядра: Limine-реквесты, баннер, ktest
+├── boot/              # конфиги меню Limine: обычный и ktest
+├── scripts/           # get-limine.sh и mkiso.sh, сборка загрузочного ISO
 ├── docs/
 │   └── ARCHITECTURE.md
-├── assets/           # логотип
-├── ROADMAP.md        # фазы и критерии готовности
+├── assets/            # логотип и скриншот баннера
+├── Makefile           # make run / make ktest
+├── ROADMAP.md         # фазы и критерии готовности
 └── CONTRIBUTING.md
 ```
 
 ## Участвовать
 
-Читай [CONTRIBUTING.md](CONTRIBUTING.md). Хорошие входные точки - задачи первых фаз роадмапа: boot-код, тесты аллокаторов, таблица покрытия syscall. Идеи по архитектуре - в discussions.
+Читай [CONTRIBUTING.md](CONTRIBUTING.md). Хорошие входные точки - задачи текущих фаз роадмапа: тесты аллокаторов, таблица покрытия syscall. Идеи по архитектуре - в discussions.
 
 ## Благодарности
 

@@ -15,6 +15,10 @@
 - Тесты обязательны для всего, что можно проверить на хосте: аллокаторы, API кадра, таблицы ABI.
 - Комментарии и доки в коде - на английском, README и docs/ - на русском. Так повелось, и это правило можно оспорить в issue.
 
+## Сборка
+
+Хост-проверки: `cargo build`, `cargo test`, `cargo fmt`, `cargo clippy`. Ядро живёт в crates/nivis-kernel и собирается под freestanding-таргет: `cargo build --release --target x86_64-unknown-none`, для запуска в QEMU проще всего `make run` и `make ktest` (нужны пакеты qemu-system-x86 и xorriso). Тулчейн пинится в rust-toolchain.toml, rustup подхватит его сам при первом вызове cargo.
+
 ## Коммиты
 
 Короткое сообщение, одна тема на коммит. Префиксы: `feat`, `fix`, `docs`, `ci`, `assets`, `init`. Пример: `feat: flake placement table`.
