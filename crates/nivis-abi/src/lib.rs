@@ -5,6 +5,11 @@
 //! unmodified Linux binaries can run against what the kernel eventually
 //! exposes. Definitions grow as the roadmap moves forward, starting with
 //! the calls the first static binaries need.
+//!
+//! Real builds are `no_std`. Tests run on the host, so the test profile
+//! links `std` back in.
+
+#![cfg_attr(not(test), no_std)]
 
 pub mod error;
 pub mod syscall;

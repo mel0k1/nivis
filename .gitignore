@@ -2,8 +2,12 @@
 /target
 
 # Build artifacts for bootable images
+/build/
+/third_party/
 *.img
 *.iso
+serial.log
+*.ppm
 
 # Editors
 .idea/

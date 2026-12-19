@@ -1,6 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["crates/nivis-core", "crates/nivis-abi"]
+members = [
+    "crates/nivis-core",
+    "crates/nivis-abi",
+    "crates/nivis-kernel",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -8,3 +12,7 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/mel0k1/nivis"
 authors = ["mel0k1"]
+
+[workspace.dependencies]
+limine = "0.6.5"
+nivis-core = { path = "crates/nivis-core" }

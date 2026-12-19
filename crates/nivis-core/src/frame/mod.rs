@@ -8,8 +8,20 @@
 //!    resource ownership.
 //! 3. The frame stays small: new features grow into rays, not here.
 //!
-//! Today the frame holds only its contract. Hardware-facing code (boot,
-//! serial output, physical memory) arrives with roadmap phase 1.
+//! Phase 1 hardware-facing modules: port I/O, serial console, CPU control,
+//! address newtypes and framebuffer drawing.
+
+mod addr;
+mod cpu;
+mod fbcon;
+mod font8x8;
+mod port;
+mod serial;
+
+pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
+pub use cpu::{halt, qemu_exit};
+pub use fbcon::{ChannelMask, Screen};
+pub use serial::Serial;
 
 /// Result type for calls that cross the frame boundary.
 pub type FrameResult<T> = Result<T, FrameError>;

@@ -1,0 +1,16 @@
+[package]
+name = "nivis-kernel"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Nivis kernel binary: Limine boot, frame console, phase-1 banner."
+
+[[bin]]
+name = "nivis"
+path = "src/main.rs"
+
+[dependencies]
+limine.workspace = true
+nivis-core.workspace = true
