@@ -74,7 +74,7 @@ jobs:
             -nographic -no-reboot > serial.log || status=$?
           cat serial.log
           test "${status:-1}" -eq 33
-          grep -q "ktest: 26/26 PASS" serial.log
+          grep -q "ktest: 31/31 PASS" serial.log
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
