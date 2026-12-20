@@ -35,7 +35,7 @@ use nivis_core::frame::Serial;
 use nivis_core::frame::idt::{self, TrapFrame};
 use nivis_core::frame::phys_slice;
 use nivis_core::frame::{PhysAddr, VirtAddr, phys_slice_mut};
-use nivis_core::mm::paging::{Flags, Mapper, PagingError};
+use nivis_core::mm::paging::{Flags, Mapper};
 use nivis_core::mm::{FRAME_SIZE, PmmError, addr_of_frame};
 
 use crate::pmem;
@@ -155,7 +155,6 @@ fn load_into(
         )
     };
     write_user_bytes(&mut mapper, hhdm, frame_addr as u64, words_bytes)?;
-    drop(mapper);
 
     let kernel_stack = alloc::vec![0u64; KERNEL_STACK_WORDS];
     klog!(
@@ -278,7 +277,6 @@ fn map_segments(bytes: &[u8], space: u64, hhdm: u64) -> Result<u64, UserError> {
             &bytes[p_offset..p_offset + filesz],
         )?;
     }
-    drop(mapper);
     Ok(entry)
 }
 
@@ -353,7 +351,7 @@ fn free_table_below(frame: u64, level: u8, hhdm: u64) {
     let entries = if level == 0 {
         &table[0..256]
     } else {
-        &table[..]
+        table
     };
     for &entry in entries {
         if entry & 1 == 0 {
