@@ -23,9 +23,9 @@ mod serial;
 pub mod sync;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
-pub use cpu::{halt, qemu_exit};
+pub use cpu::{cr3_read, cr3_write, enable_nxe, halt, invlpg, qemu_exit};
 pub use fbcon::{ChannelMask, Screen};
-pub use phys::{phys_slice, phys_slice_mut};
+pub use phys::{phys_slice, phys_slice_mut, virt_slice_mut};
 pub use serial::Serial;
 
 /// Result type for calls that cross the frame boundary.

@@ -1,10 +1,11 @@
-//! The memory ray: physical frame allocation.
+//! The memory ray: physical frames, page tables and the kernel heap.
 //!
 //! Crystallized in-frame by the flake policy (`Ray::Memory`), so the code
 //! lives here and runs inside the kernel address space. Everything in
-//! this module is pure logic over frame numbers - no hardware access, no
-//! `unsafe`. That keeps the allocators testable on the host, where the
-//! firmware memory map is replaced by made-up regions.
+//! this module is pure logic - no hardware access, no `unsafe`. Table
+//! walks and heap blocks work over checked slices, so the whole ray is
+//! testable on the host, where firmware structures are replaced by
+//! made-up regions.
 //!
 //! Boot order, as the roadmap phase 2 lays it out:
 //!
@@ -12,15 +13,19 @@
 //!    usable regions;
 //! 2. [`BumpPfa`] serves the first frames, including the storage the
 //!    bitmap will need;
-//! 3. [`BitmapPfa`] takes over and stays for the kernel's whole life.
+//! 3. [`BitmapPfa`] takes over and stays for the kernel's whole life;
+//! 4. the kernel clones its page tables ([`paging`]) and maps a heap
+//!    region, served by [`FreeListHeap`] behind `GlobalAlloc`.
 
 pub mod bitmap;
 pub mod bump;
+pub mod paging;
 pub mod region;
 
 use crate::frame::PhysAddr;
 pub use bitmap::BitmapPfa;
 pub use bump::{BitmapPlan, BumpPfa};
+pub use paging::{FaultCode, Flags, Indices, Mapper, PagingBackend, PagingError, WalkStop};
 pub use region::{Region, RegionList};
 
 /// Size of one frame: the smallest unit the allocators hand out.
