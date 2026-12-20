@@ -19,12 +19,14 @@
 
 pub mod bitmap;
 pub mod bump;
+pub mod heap;
 pub mod paging;
 pub mod region;
 
 use crate::frame::PhysAddr;
 pub use bitmap::BitmapPfa;
 pub use bump::{BitmapPlan, BumpPfa};
+pub use heap::{FreeListHeap, HeapError};
 pub use paging::{FaultCode, Flags, Indices, Mapper, PagingBackend, PagingError, WalkStop};
 pub use region::{Region, RegionList};
 
