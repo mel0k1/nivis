@@ -3,10 +3,13 @@
 use core::fmt::Write;
 use core::panic::PanicInfo;
 
-use nivis_core::frame::{Serial, halt};
+use nivis_core::frame::{Serial, disable_interrupts, halt};
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    // Ticks off first: a panicking thread must not be preempted into
+    // running someone else while the machine is supposed to be stopped.
+    disable_interrupts();
     let mut console = Serial::com1();
     // The panic may fire before boot reached the console setup.
     console.init();

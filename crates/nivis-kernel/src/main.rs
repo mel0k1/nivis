@@ -1,10 +1,10 @@
 //! Nivis kernel entry point.
 //!
-//! Roadmap phase 2: boot through Limine, bring up the frame console,
+//! Roadmap phase 3: boot through Limine, bring up the frame console,
 //! take physical memory, then virtual memory - own page tables and a
-//! kernel heap - and print the banner. The boot protocol hands us long
-//! mode, a stack, the higher-half mapping and boot information;
-//! everything below is Rust.
+//! kernel heap - then raise threads and the preemptive tick, and print
+//! the banner. The boot protocol hands us long mode, a stack, the
+//! higher-half mapping and boot information; everything below is Rust.
 
 #![no_std]
 #![no_main]
@@ -23,6 +23,7 @@ mod klog;
 mod ktest;
 mod panic;
 mod pmem;
+mod sched;
 mod vmem;
 
 use banner::BootInfo;
@@ -35,7 +36,7 @@ use limine::{
 };
 use nivis_core::{
     VERSION,
-    frame::{ChannelMask, Screen, Serial, halt},
+    frame::{ChannelMask, Screen, Serial},
 };
 
 // End of the kernel image in the virtual address space; the linker
@@ -127,12 +128,18 @@ extern "C" fn _start() -> ! {
     banner::print_serial(&info);
     banner::draw_screen(&info);
 
+    // Threads and the tick: the boot thread joins the table first, then
+    // the timer starts rotating it. Everything from here on runs
+    // preemptible - the ktest checks included.
+    sched::init();
+    sched::start_timer();
+
     if info.cmdline.contains("ktest") {
         ktest::run(&info);
     }
 
-    klog!("boot complete, halting");
-    halt()
+    klog!("boot complete, idle scheduler running");
+    sched::run_idle()
 }
 
 /// Collects everything the kernel needs from the boot protocol.
