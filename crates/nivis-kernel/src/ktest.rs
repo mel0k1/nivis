@@ -1,5 +1,6 @@
-//! In-kernel test runner: the ktest scaffold of roadmap phase 1, grown by
-//! the phase 2 checks - physical allocators, the heap and paging.
+//! In-kernel test runner: the ktest scaffold of roadmap phase 1, grown
+//! by the phase 2 checks - physical allocators, the heap and paging -
+//! and by the phase 3 checks: kernel threads and the preemptive tick.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
@@ -11,24 +12,26 @@
 //! frames back, so the last check can compare against the boot baseline.
 //! Heap checks run through the global allocator and must leave the heap
 //! with zero live bytes; paging checks use the scratch page mapped at
-//! boot and allocate nothing at all.
+//! boot and allocate nothing at all. Scheduler checks spawn real kernel
+//! threads and join them; the tick keeps preempting everyone throughout.
 
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nivis_core::flake::{Placement, Ray};
 use nivis_core::frame::{Serial, VirtAddr, halt, phys_slice_mut, qemu_exit, virt_slice_mut};
 use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_frame};
 
 use crate::banner::BootInfo;
-use crate::{pmem, vmem};
+use crate::{pmem, sched, vmem};
 
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 19] = [
+const CHECKS: [Check; 25] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -48,6 +51,12 @@ const CHECKS: [Check; 19] = [
     ("paging-double-map", check_paging_double_map),
     ("paging-fault-decode", check_paging_fault_decode),
     ("paging-walk-diagnosis", check_paging_walk_diagnosis),
+    ("sched-spawn-join", check_sched_spawn_join),
+    ("sched-preempt-counters", check_sched_preempt_counters),
+    ("sched-pingpong", check_sched_pingpong),
+    ("sched-sleep-wake", check_sched_sleep_wake),
+    ("sched-stack-integrity", check_sched_stack_integrity),
+    ("sched-no-leak", check_sched_no_leak),
 ];
 
 fn check_bootloader(info: &BootInfo) -> bool {
@@ -317,19 +326,62 @@ fn check_heap_storm(_info: &BootInfo) -> bool {
 }
 
 fn check_heap_no_leak(_info: &BootInfo) -> bool {
-    // Everything the earlier checks allocated is back: zero payload bytes,
-    // zero live blocks, the whole region in the free list again.
-    match (
+    // Everything the earlier checks allocated is back: the heap sits
+    // exactly at its boot baseline - the one permanent resident, the
+    // scheduler task table, was reserved before the baseline was taken.
+    heap_at_baseline()
+}
+
+/// True when the heap counters match the state captured at boot.
+fn heap_at_baseline() -> bool {
+    let (Some(used), Some(allocated), Some(free), Some(capacity)) = (
         vmem::heap_used(),
         vmem::heap_allocated(),
         vmem::heap_free_bytes(),
         vmem::heap_capacity(),
-    ) {
-        (Some(used), Some(allocated), Some(free), Some(capacity)) => {
-            used == 0 && allocated == 0 && free == capacity
-        }
-        _ => false,
-    }
+    ) else {
+        return false;
+    };
+    let (Some(base_used), Some(base_allocated), Some(base_free), Some(base_capacity)) = (
+        heap_baseline_used(),
+        heap_baseline_allocated(),
+        heap_baseline_free(),
+        heap_baseline_capacity(),
+    ) else {
+        return false;
+    };
+    used as u64 == base_used
+        && allocated as u64 == base_allocated
+        && free as u64 == base_free
+        && capacity as u64 == base_capacity
+}
+
+/// Heap counters right after boot, before any check ran. The scheduler
+/// task table is part of that baseline: it is permanent kernel
+/// infrastructure, reserved up front so later spawns never reallocate.
+static HEAP_BASE_USED: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_BASE_ALLOCATED: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_BASE_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
+static HEAP_BASE_CAPACITY: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn heap_baseline_used() -> Option<u64> {
+    let value = HEAP_BASE_USED.load(Ordering::Relaxed);
+    (value != u64::MAX).then_some(value)
+}
+
+fn heap_baseline_allocated() -> Option<u64> {
+    let value = HEAP_BASE_ALLOCATED.load(Ordering::Relaxed);
+    (value != u64::MAX).then_some(value)
+}
+
+fn heap_baseline_free() -> Option<u64> {
+    let value = HEAP_BASE_FREE.load(Ordering::Relaxed);
+    (value != u64::MAX).then_some(value)
+}
+
+fn heap_baseline_capacity() -> Option<u64> {
+    let value = HEAP_BASE_CAPACITY.load(Ordering::Relaxed);
+    (value != u64::MAX).then_some(value)
 }
 
 fn check_paging_map_translate(info: &BootInfo) -> bool {
@@ -409,8 +461,188 @@ fn check_paging_walk_diagnosis(_info: &BootInfo) -> bool {
             .unwrap_or(false)
 }
 
+// ---- phase 3: threads and the preemptive scheduler ----
+
+/// Spawned workers report success here, one slot per worker.
+static WORKER_OK: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+
+extern "C" fn verify_worker(slot: u64) {
+    // Heap work on a private stack: the pattern must survive every
+    // preemption the tick interleaves into it.
+    let mut buffer = Vec::with_capacity(128);
+    for index in 0..128u64 {
+        buffer.push((slot << 32) | index);
+    }
+    let ok = buffer
+        .iter()
+        .enumerate()
+        .all(|(index, word)| *word == (slot << 32) | index as u64);
+    WORKER_OK[slot as usize].store(ok as u64, Ordering::Relaxed);
+}
+
+fn check_sched_spawn_join(_info: &BootInfo) -> bool {
+    let mut ids = Vec::new();
+    for slot in 0..3u64 {
+        match sched::spawn("ktest-worker", verify_worker, slot) {
+            Ok(id) => ids.push(id),
+            Err(_) => return false,
+        }
+    }
+    ids.into_iter().all(|id| sched::join(id).is_ok())
+        && WORKER_OK.iter().all(|ok| ok.load(Ordering::Relaxed) == 1)
+}
+
+/// Busy counters: two threads that never yield, so only the timer can
+/// give them turns.
+static BUSY_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static BUSY_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn busy_counter(slot: u64) {
+    let deadline = BUSY_UNTIL.load(Ordering::Relaxed);
+    while sched::ticks() < deadline {
+        BUSY_COUNTS[slot as usize].fetch_add(1, Ordering::Relaxed);
+    }
+    sched::yield_now();
+}
+
+fn check_sched_preempt_counters(_info: &BootInfo) -> bool {
+    // Twenty ticks: two hundred milliseconds of forced interleaving.
+    BUSY_COUNTS[0].store(0, Ordering::Relaxed);
+    BUSY_COUNTS[1].store(0, Ordering::Relaxed);
+    BUSY_UNTIL.store(sched::ticks() + 20, Ordering::Relaxed);
+    let Ok(first) = sched::spawn("ktest-busy-0", busy_counter, 0) else {
+        return false;
+    };
+    let Ok(second) = sched::spawn("ktest-busy-1", busy_counter, 1) else {
+        return false;
+    };
+    sched::join(first).is_ok()
+        && sched::join(second).is_ok()
+        && BUSY_COUNTS[0].load(Ordering::Relaxed) > 0
+        && BUSY_COUNTS[1].load(Ordering::Relaxed) > 0
+}
+
+/// Strict turn-taking: a player acts only when the turn flag names it,
+/// then hands the turn on. Full round counts on both sides prove the
+/// handshake held through every preemption.
+static PING_TURN: AtomicU64 = AtomicU64::new(0);
+static PING_ROUNDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Fifty rounds, two quanta each: about a second of alternating.
+const PING_TARGET: u64 = 50;
+
+extern "C" fn pingpong_player(slot: u64) {
+    for round in 0..PING_TARGET {
+        while PING_TURN.load(Ordering::Relaxed) != slot {
+            core::hint::spin_loop();
+        }
+        PING_ROUNDS[slot as usize].store(round + 1, Ordering::Relaxed);
+        PING_TURN.store(1 - slot, Ordering::Relaxed);
+    }
+}
+
+fn check_sched_pingpong(_info: &BootInfo) -> bool {
+    PING_TURN.store(0, Ordering::Relaxed);
+    let Ok(first) = sched::spawn("ktest-ping", pingpong_player, 0) else {
+        return false;
+    };
+    let Ok(second) = sched::spawn("ktest-pong", pingpong_player, 1) else {
+        return false;
+    };
+    sched::join(first).is_ok()
+        && sched::join(second).is_ok()
+        && PING_ROUNDS
+            .iter()
+            .all(|rounds| rounds.load(Ordering::Relaxed) == PING_TARGET)
+}
+
+/// A sleeper that must wake on the tick deadline, not before.
+static SLEPT_ENOUGH: AtomicBool = AtomicBool::new(false);
+static SLEEP_T0: AtomicU64 = AtomicU64::new(0);
+static SLEEP_T1: AtomicU64 = AtomicU64::new(0);
+const SLEEP_SPAN: u64 = 5;
+
+extern "C" fn sleeper(_arg: u64) {
+    SLEEP_T0.store(sched::ticks(), Ordering::Relaxed);
+    sched::sleep_ticks(SLEEP_SPAN);
+    SLEEP_T1.store(sched::ticks(), Ordering::Relaxed);
+    SLEPT_ENOUGH.store(true, Ordering::Relaxed);
+}
+
+fn check_sched_sleep_wake(_info: &BootInfo) -> bool {
+    SLEPT_ENOUGH.store(false, Ordering::Relaxed);
+    let Ok(id) = sched::spawn("ktest-sleeper", sleeper, 0) else {
+        return false;
+    };
+    sched::join(id).is_ok()
+        && SLEPT_ENOUGH.load(Ordering::Relaxed)
+        && SLEEP_T1.load(Ordering::Relaxed) - SLEEP_T0.load(Ordering::Relaxed) >= SLEEP_SPAN
+}
+
+/// Stack-resident state across three forced yields: the pattern must
+/// come back intact after every switch away and back.
+static STACK_OK: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+const STACK_PATTERN_LEN: usize = 512;
+
+extern "C" fn stack_keeper(slot: u64) {
+    let mut guard = [0u8; STACK_PATTERN_LEN];
+    for (index, byte) in guard.iter_mut().enumerate() {
+        *byte = (slot as usize ^ index) as u8;
+    }
+    for _ in 0..3 {
+        sched::yield_now();
+    }
+    let ok = guard
+        .iter()
+        .enumerate()
+        .all(|(index, byte)| *byte == (slot as usize ^ index) as u8);
+    STACK_OK[slot as usize].store(ok as u64, Ordering::Relaxed);
+}
+
+fn check_sched_stack_integrity(_info: &BootInfo) -> bool {
+    for ok in &STACK_OK {
+        ok.store(0, Ordering::Relaxed);
+    }
+    let mut ids = Vec::new();
+    for slot in 0..3u64 {
+        match sched::spawn("ktest-stacker", stack_keeper, slot) {
+            Ok(id) => ids.push(id),
+            Err(_) => return false,
+        }
+    }
+    ids.into_iter().all(|id| sched::join(id).is_ok())
+        && STACK_OK.iter().all(|ok| ok.load(Ordering::Relaxed) == 1)
+}
+
+fn check_sched_no_leak(_info: &BootInfo) -> bool {
+    // Every spawned thread joined and every stack swept: the heap is
+    // back at its boot baseline and the frame allocator untouched by
+    // phase 3.
+    heap_at_baseline()
+        && matches!(
+            (
+                pmem::baseline_free(),
+                pmem::with_pmm(|bitmap, _, _| bitmap.free_count())
+            ),
+            (Some(baseline), Some(free)) if free == baseline
+        )
+}
+
 /// Runs every check and ends the machine with a deterministic status.
 pub fn run(info: &BootInfo) -> ! {
+    // Capture the heap baseline once the permanent residents (the
+    // scheduler task table) are in place and before any check runs.
+    if let (Some(used), Some(allocated), Some(free), Some(capacity)) = (
+        vmem::heap_used(),
+        vmem::heap_allocated(),
+        vmem::heap_free_bytes(),
+        vmem::heap_capacity(),
+    ) {
+        HEAP_BASE_USED.store(used as u64, Ordering::Relaxed);
+        HEAP_BASE_ALLOCATED.store(allocated as u64, Ordering::Relaxed);
+        HEAP_BASE_FREE.store(free as u64, Ordering::Relaxed);
+        HEAP_BASE_CAPACITY.store(capacity as u64, Ordering::Relaxed);
+    }
+
     let mut passed = 0;
     for (name, check) in CHECKS {
         if check(info) {
