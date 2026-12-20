@@ -262,19 +262,13 @@ macro_rules! plain_stub {
                 ::core::stringify!($name), ":\n",
                 "push qword ptr 0\n",
                 "push qword ptr {vector}\n",
-                "mov dx, 0x3f8\nmov al, 0x50\nout dx, al\n", // P = iret frame saved
                 "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
                 "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
-                "mov dx, 0x3f8\nmov al, 0x52\nout dx, al\n", // R = before reg pushes
-                "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
-                "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
-                "mov dx, 0x3f8\nmov al, 0x47\nout dx, al\n", // G = gprs saved
                 "mov rdi, rsp\n",
                 "mov rsi, cr2\n",
                 "and rsp, -16\n",
                 "sub rsp, 8\n",
                 "push rdi\n",
-                "mov dx, 0x3f8\nmov al, 0x44\nout dx, al\n", // D = before dispatch
                 "call {dispatch}\n",
                 "pop rsp\n",
                 "pop rax\npop rbx\npop rcx\npop rdx\npop rsi\npop rdi\npop rbp\n",
@@ -299,16 +293,11 @@ macro_rules! err_stub {
                 "push qword ptr {vector}\n",
                 "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
                 "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
-                "mov dx, 0x3f8\nmov al, 0x52\nout dx, al\n", // R = before reg pushes
-                "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
-                "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
-                "mov dx, 0x3f8\nmov al, 0x47\nout dx, al\n", // G = gprs saved
                 "mov rdi, rsp\n",
                 "mov rsi, cr2\n",
                 "and rsp, -16\n",
                 "sub rsp, 8\n",
                 "push rdi\n",
-                "mov dx, 0x3f8\nmov al, 0x44\nout dx, al\n", // D = before dispatch
                 "call {dispatch}\n",
                 "pop rsp\n",
                 "pop rax\npop rbx\npop rcx\npop rdx\npop rsi\npop rdi\npop rbp\n",
