@@ -17,6 +17,7 @@ mod addr;
 mod cpu;
 mod fbcon;
 mod font8x8;
+pub mod idt;
 mod phys;
 mod port;
 mod serial;
