@@ -11,7 +11,8 @@
 //! Phase 1 hardware-facing modules: port I/O, serial console, CPU control,
 //! address newtypes and framebuffer drawing. Phase 2 adds the checked
 //! higher-half window over physical memory (`phys`) and the boot spinlock
-//! (`sync`).
+//! (`sync`). Phase 3 brings the interrupt machinery the scheduler runs
+//! on: the PIT tick (`pit`) behind the remapped PIC (`pic`).
 
 mod addr;
 mod cpu;
@@ -19,12 +20,17 @@ mod fbcon;
 mod font8x8;
 pub mod idt;
 mod phys;
+pub mod pic;
+pub mod pit;
 mod port;
 mod serial;
 pub mod sync;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
-pub use cpu::{cr3_read, cr3_write, enable_nxe, halt, invlpg, qemu_exit};
+pub use cpu::{
+    cr3_read, cr3_write, disable_interrupts, disable_local_apic, enable_interrupts, enable_nxe,
+    halt, halt_until_interrupt, invlpg, qemu_exit,
+};
 pub use fbcon::{ChannelMask, Screen};
 pub use phys::{phys_slice, phys_slice_mut, virt_slice_mut};
 pub use serial::Serial;
