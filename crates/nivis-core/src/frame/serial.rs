@@ -69,6 +69,16 @@ impl Serial {
         }
     }
 
+    /// Blocking write of raw bytes.
+    ///
+    /// User programs send byte strings, not `&str`: what they wrote is
+    /// what lands on the wire, checked bytes or not.
+    pub fn write_bytes(&self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_byte(byte);
+        }
+    }
+
     /// Hardware self-test: the MCR loop bit routes TX back into RX.
     ///
     /// Writes one known byte, waits for it in the receive buffer and checks

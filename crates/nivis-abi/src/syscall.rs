@@ -12,6 +12,8 @@ pub mod number {
     pub const CLOSE: u64 = 3;
     pub const MMAP: u64 = 9;
     pub const BRK: u64 = 12;
+    /// Who am I: the thread id the kernel handed out at spawn.
+    pub const GETPID: u64 = 39;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
 }

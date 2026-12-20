@@ -1,6 +1,7 @@
 //! In-kernel test runner: the ktest scaffold of roadmap phase 1, grown
 //! by the phase 2 checks - physical allocators, the heap and paging -
-//! and by the phase 3 checks: kernel threads and the preemptive tick.
+//! by the phase 3 checks: kernel threads and the preemptive tick - and
+//! by phase 4, part 1: a real Linux-ABI ELF loaded into ring 3.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
@@ -13,7 +14,8 @@
 //! Heap checks run through the global allocator and must leave the heap
 //! with zero live bytes; paging checks use the scratch page mapped at
 //! boot and allocate nothing at all. Scheduler checks spawn real kernel
-//! threads and join them; the tick keeps preempting everyone throughout.
+//! threads and join them; the tick keeps preempting everyone throughout,
+//! and the user check's process is preempted in ring 3 the same way.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -26,12 +28,16 @@ use nivis_core::frame::{Serial, VirtAddr, halt, phys_slice_mut, qemu_exit, virt_
 use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_frame};
 
 use crate::banner::BootInfo;
-use crate::{pmem, sched, vmem};
+use crate::{pmem, sched, user, vmem};
+
+/// The first user program, built by the kernel crate's build step and
+/// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
+static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.elf"));
 
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 25] = [
+const CHECKS: [Check; 26] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -56,6 +62,7 @@ const CHECKS: [Check; 25] = [
     ("sched-pingpong", check_sched_pingpong),
     ("sched-sleep-wake", check_sched_sleep_wake),
     ("sched-stack-integrity", check_sched_stack_integrity),
+    ("user-elf-run", check_user_elf_run),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -611,6 +618,29 @@ fn check_sched_stack_integrity(_info: &BootInfo) -> bool {
     }
     ids.into_iter().all(|id| sched::join(id).is_ok())
         && STACK_OK.iter().all(|ok| ok.load(Ordering::Relaxed) == 1)
+}
+
+/// Loads the embedded user program, raises it in ring 3 and joins it.
+///
+/// Green means: the ELF parsed and mapped, the task entered user mode,
+/// survived the tick preempting it there, answered its exit through the
+/// real `syscall` instruction with code 0 - and the kernel reaped its
+/// address space afterwards, which the closing no-leak check proves.
+fn check_user_elf_run(_info: &BootInfo) -> bool {
+    let Ok(image) = user::load_elf("hello", USER_ELF) else {
+        klog!("[ktest] user elf refused by the loader");
+        return false;
+    };
+    let Ok(id) = sched::spawn_user(sched::UserTask {
+        name: "hello",
+        address_space: image.space,
+        saved_rsp: image.saved_rsp,
+        kernel_stack: image.kernel_stack,
+    }) else {
+        klog!("[ktest] user task refused by the scheduler");
+        return false;
+    };
+    matches!(sched::join(id), Ok(0))
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

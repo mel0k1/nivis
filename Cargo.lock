@@ -21,5 +21,6 @@ name = "nivis-kernel"
 version = "0.1.0"
 dependencies = [
  "limine",
+ "nivis-abi",
  "nivis-core",
 ]

@@ -11,6 +11,8 @@ pub enum AbiError {
     NotPermitted = 1,
     /// No such file or directory (ENOENT).
     NoSuchEntry = 2,
+    /// Bad file descriptor (EBADF).
+    BadFileDescriptor = 9,
     /// Invalid argument (EINVAL).
     InvalidArgument = 22,
     /// Function not implemented (ENOSYS).

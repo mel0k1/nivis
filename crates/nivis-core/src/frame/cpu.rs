@@ -202,7 +202,7 @@ pub fn enable_nxe() {
 pub fn enable_nxe() {}
 
 #[cfg(target_arch = "x86_64")]
-fn read_msr(msr: u32) -> u64 {
+pub(crate) fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     unsafe {
         core::arch::asm!(
@@ -217,7 +217,7 @@ fn read_msr(msr: u32) -> u64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn write_msr(msr: u32, value: u64) {
+pub(crate) fn write_msr(msr: u32, value: u64) {
     unsafe {
         core::arch::asm!(
             "wrmsr",

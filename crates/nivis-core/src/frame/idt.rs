@@ -149,6 +149,32 @@ pub fn initial_frame_words(
     (words, frame_addr)
 }
 
+/// Returns the address to park an interrupt frame at.
+///
+/// A frame that caught a thread in ring 3 sits on the TSS interrupt
+/// stack - one landing zone shared by every ring-3 entry - and must move
+/// onto the thread's own kernel stack before it can be parked: the next
+/// interrupt from user mode would otherwise overwrite a sleeping
+/// thread's context. Kernel frames stay where their stub pushed them.
+///
+/// `kernel_stack_top` is the interrupted thread's kernel stack top; the
+/// frame is written just below it, where the syscall entry stub builds
+/// its frames too - the two never coexist, because a parked thread is
+/// not running and a running thread's last frame was already popped.
+pub fn parked_frame_at(frame: &TrapFrame, kernel_stack_top: usize) -> usize {
+    let addr = core::ptr::from_ref(frame) as usize;
+    if frame.cs & 3 != 3 {
+        return addr;
+    }
+    let dst = kernel_stack_top - core::mem::size_of::<TrapFrame>();
+    // TEMP debug via raw write log through serial is unavailable in the
+    // frame; the caller logs the relocation itself.
+    unsafe {
+        core::ptr::write(dst as *mut TrapFrame, *frame);
+    }
+    dst
+}
+
 /// One 16-byte interrupt gate (SDM vol. 3, figure 6-7).
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
@@ -236,13 +262,19 @@ macro_rules! plain_stub {
                 ::core::stringify!($name), ":\n",
                 "push qword ptr 0\n",
                 "push qword ptr {vector}\n",
+                "mov dx, 0x3f8\nmov al, 0x50\nout dx, al\n", // P = iret frame saved
                 "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
                 "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
+                "mov dx, 0x3f8\nmov al, 0x52\nout dx, al\n", // R = before reg pushes
+                "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
+                "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
+                "mov dx, 0x3f8\nmov al, 0x47\nout dx, al\n", // G = gprs saved
                 "mov rdi, rsp\n",
                 "mov rsi, cr2\n",
                 "and rsp, -16\n",
                 "sub rsp, 8\n",
                 "push rdi\n",
+                "mov dx, 0x3f8\nmov al, 0x44\nout dx, al\n", // D = before dispatch
                 "call {dispatch}\n",
                 "pop rsp\n",
                 "pop rax\npop rbx\npop rcx\npop rdx\npop rsi\npop rdi\npop rbp\n",
@@ -267,11 +299,16 @@ macro_rules! err_stub {
                 "push qword ptr {vector}\n",
                 "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
                 "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
+                "mov dx, 0x3f8\nmov al, 0x52\nout dx, al\n", // R = before reg pushes
+                "push r15\npush r14\npush r13\npush r12\npush r11\npush r10\npush r9\npush r8\n",
+                "push rbp\npush rdi\npush rsi\npush rdx\npush rcx\npush rbx\npush rax\n",
+                "mov dx, 0x3f8\nmov al, 0x47\nout dx, al\n", // G = gprs saved
                 "mov rdi, rsp\n",
                 "mov rsi, cr2\n",
                 "and rsp, -16\n",
                 "sub rsp, 8\n",
                 "push rdi\n",
+                "mov dx, 0x3f8\nmov al, 0x44\nout dx, al\n", // D = before dispatch
                 "call {dispatch}\n",
                 "pop rsp\n",
                 "pop rax\npop rbx\npop rcx\npop rdx\npop rsi\npop rdi\npop rbp\n",

@@ -13,4 +13,5 @@ path = "src/main.rs"
 
 [dependencies]
 limine.workspace = true
+nivis-abi.workspace = true
 nivis-core.workspace = true

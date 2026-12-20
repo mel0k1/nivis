@@ -1,9 +1,10 @@
 //! Nivis kernel entry point.
 //!
-//! Roadmap phase 3: boot through Limine, bring up the frame console,
-//! take physical memory, then virtual memory - own page tables and a
-//! kernel heap - then raise threads and the preemptive tick, and print
-//! the banner. The boot protocol hands us long mode, a stack, the
+//! Roadmap phase 4, part 1: boot through Limine, bring up the frame
+//! console, take physical memory, then virtual memory - own page tables
+//! and a kernel heap - then raise threads and the preemptive tick, own
+//! the descriptor tables, arm the syscall instruction, and print the
+//! banner. The boot protocol hands us long mode, a stack, the
 //! higher-half mapping and boot information; everything below is Rust.
 
 #![no_std]
@@ -24,6 +25,7 @@ mod ktest;
 mod panic;
 mod pmem;
 mod sched;
+mod user;
 mod vmem;
 
 use banner::BootInfo;
@@ -36,7 +38,7 @@ use limine::{
 };
 use nivis_core::{
     VERSION,
-    frame::{ChannelMask, Screen, Serial},
+    frame::{ChannelMask, Screen, Serial, gdt, syscall},
 };
 
 // End of the kernel image in the virtual address space; the linker
@@ -120,10 +122,13 @@ extern "C" fn _start() -> ! {
         kernel_range,
     );
 
+    gdt::install();
+
     // Faults get a diagnosis before the memory layer goes live: if the
     // tables or the heap break boot, the journal explains why.
     fault::install();
     vmem::init(info.hhdm_offset);
+    user::init(info.hhdm_offset);
 
     banner::print_serial(&info);
     banner::draw_screen(&info);
@@ -132,6 +137,7 @@ extern "C" fn _start() -> ! {
     // the timer starts rotating it. Everything from here on runs
     // preemptible - the ktest checks included.
     sched::init();
+    syscall::install();
     sched::start_timer();
 
     if info.cmdline.contains("ktest") {

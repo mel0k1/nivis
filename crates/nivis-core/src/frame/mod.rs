@@ -12,12 +12,15 @@
 //! address newtypes and framebuffer drawing. Phase 2 adds the checked
 //! higher-half window over physical memory (`phys`) and the boot spinlock
 //! (`sync`). Phase 3 brings the interrupt machinery the scheduler runs
-//! on: the PIT tick (`pit`) behind the remapped PIC (`pic`).
+//! on: the PIT tick (`pit`) behind the remapped PIC (`pic`). Phase 4
+//! opens the door to ring 3: the kernel's own descriptor tables (`gdt`)
+//! and the `syscall` entry (`syscall`).
 
 mod addr;
 mod cpu;
 mod fbcon;
 mod font8x8;
+pub mod gdt;
 pub mod idt;
 mod phys;
 pub mod pic;
@@ -25,6 +28,7 @@ pub mod pit;
 mod port;
 mod serial;
 pub mod sync;
+pub mod syscall;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
 pub use cpu::{

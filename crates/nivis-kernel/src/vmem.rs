@@ -57,7 +57,10 @@ static SCRATCH_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Serves the mapper from the kernel's own state: frames from the
 /// physical allocator, tables through the frame's checked HHDM window.
-struct KernelBackend;
+///
+/// Address-space generic: the mapper it feeds may walk any root, so the
+/// user ray reuses it for process tables as well.
+pub(crate) struct KernelBackend;
 
 impl PagingBackend for KernelBackend {
     fn alloc_frame(&mut self) -> Result<u64, PmmError> {
@@ -70,6 +73,16 @@ impl PagingBackend for KernelBackend {
             .map_err(|_| PagingError::InvalidArgument)?;
         slice.try_into().map_err(|_| PagingError::InvalidArgument)
     }
+}
+
+/// A fresh backend over the same primitives as boot.
+pub(crate) fn checked_backend() -> KernelBackend {
+    KernelBackend
+}
+
+/// The HHDM offset, for rays that build on the checked window.
+pub(crate) fn hhdm_offset() -> u64 {
+    HHDM_OFFSET.load(Ordering::Relaxed)
 }
 
 /// Boots the memory-management layer: own tables, then the heap.
@@ -182,6 +195,16 @@ pub fn init(hhdm_offset: u64) {
 /// Frames the heap region covers, in MiB, for the journal lines.
 fn heap_mib() -> u64 {
     HEAP_PAGES * FRAME_SIZE / (1024 * 1024)
+}
+
+/// Frame number of the kernel's own PML4, once `init` has run.
+///
+/// Every kernel thread runs under these tables; user address spaces
+/// clone their upper half from here, and the scheduler compares against
+/// this root to decide whether a CR3 switch is due.
+pub fn kernel_pml4() -> Option<u64> {
+    let frame = PML4_FRAME.load(Ordering::Relaxed);
+    (frame != u64::MAX).then_some(frame)
 }
 
 /// Runs `f` with a mapper over the kernel's own tables. `None` until

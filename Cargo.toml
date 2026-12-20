@@ -15,4 +15,5 @@ authors = ["mel0k1"]
 
 [workspace.dependencies]
 limine = "0.6.5"
+nivis-abi = { path = "crates/nivis-abi" }
 nivis-core = { path = "crates/nivis-core" }

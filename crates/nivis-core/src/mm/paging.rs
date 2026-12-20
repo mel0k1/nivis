@@ -255,13 +255,36 @@ impl<'a> Mapper<'a> {
             return Err(PagingError::InvalidArgument);
         }
         let index = Indices::from_virt(virt);
-        let table_frame = self.walk_or_create(index)?;
+        let user = flags.contains(Flags::USER);
+        let table_frame = self.walk_or_create(index, user)?;
         let table = self.backend.table(table_frame)?;
         let entry = &mut table[index.pt];
         if Flags::from_bits(*entry).contains(Flags::PRESENT) {
             return Err(PagingError::AlreadyMapped);
         }
         *entry = addr_of_frame(frame).as_u64() | Flags::PRESENT.union(flags).bits();
+        Ok(())
+    }
+
+    /// Adds flag bits to an existing mapping: rights can only grow.
+    ///
+    /// Two segments of a small image may share one 4 KiB page - the read
+    /// only code mapped first, a writable tail mapped second. The frame
+    /// behind the mapping does not change; the walk must already exist,
+    /// so this never allocates.
+    pub fn merge_flags(&mut self, virt: VirtAddr, flags: Flags) -> Result<(), PagingError> {
+        if !virt.as_u64().is_multiple_of(FRAME_SIZE) {
+            return Err(PagingError::InvalidArgument);
+        }
+        let index = Indices::from_virt(virt);
+        let user = flags.contains(Flags::USER);
+        let table_frame = self.walk_or_create(index, user)?;
+        let table = self.backend.table(table_frame)?;
+        let entry = &mut table[index.pt];
+        if !Flags::from_bits(*entry).contains(Flags::PRESENT) {
+            return Err(PagingError::InvalidArgument);
+        }
+        *entry |= flags.bits();
         Ok(())
     }
 
@@ -320,7 +343,7 @@ impl<'a> Mapper<'a> {
 
     /// Walks to the leaf table for `index`, creating missing intermediate
     /// tables. Returns the leaf table's frame number.
-    fn walk_or_create(&mut self, index: Indices) -> Result<u64, PagingError> {
+    fn walk_or_create(&mut self, index: Indices, user: bool) -> Result<u64, PagingError> {
         let mut frame = self.pml4_frame;
         for slot in [index.pml4, index.pdpt, index.pd] {
             let entry = {
@@ -335,14 +358,22 @@ impl<'a> Mapper<'a> {
                 continue;
             }
             // New table: zeroed before linking, so no stale bits show up.
+            // Two rules the mid-walk entries must obey, or user mappings
+            // break in ways the fault code hides:
+            // - no no-execute bit: NX on a mid-walk level forbids
+            //   execution in everything under it;
+            // - the user bit travels with the branch, because a
+            //   supervisor entry above a user leaf makes every user
+            //   access a fault that looks exactly like a forbidden fetch.
             let fresh = self
                 .backend
                 .alloc_frame()
                 .map_err(PagingError::OutOfFrames)?;
             self.backend.table(fresh)?.fill(0);
-            let table_flags = Flags::PRESENT
-                .union(Flags::WRITABLE)
-                .union(Flags::NO_EXECUTE);
+            let mut table_flags = Flags::PRESENT.union(Flags::WRITABLE);
+            if user {
+                table_flags = table_flags.union(Flags::USER);
+            }
             {
                 let table = self.backend.table(frame)?;
                 table[slot] = addr_of_frame(fresh).as_u64() | table_flags.bits();

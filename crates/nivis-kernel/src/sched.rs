@@ -32,7 +32,12 @@ use alloc::vec::Vec;
 
 use nivis_core::frame::idt::{self, TrapFrame};
 use nivis_core::frame::sync::SpinLock;
-use nivis_core::frame::{disable_local_apic, enable_interrupts, halt_until_interrupt, pic, pit};
+use nivis_core::frame::{
+    cr3_write, disable_local_apic, enable_interrupts, halt_until_interrupt, pic, pit, syscall,
+};
+use nivis_core::mm::addr_of_frame;
+
+use crate::vmem;
 
 /// Timer rate: a hundred quanta a second, a 10 ms slice. Fast enough to
 /// interleave the ktest threads, slow enough to stay cheap under TCG.
@@ -46,7 +51,8 @@ const QUANTUM_TICKS: u32 = 1;
 const MAX_TASKS: usize = 64;
 
 /// Kernel stack per thread: 16 KiB covers every ktest depth with room.
-const STACK_WORDS: usize = 16 * 1024 / 8;
+/// User tasks get the same budget - their syscall frames live here.
+pub const KERNEL_STACK_WORDS: usize = 16 * 1024 / 8;
 
 /// Flags a fresh task starts with: interrupts on, bit 1 always reads 1.
 const FRESH_RFLAGS: u64 = 0x202;
@@ -87,13 +93,25 @@ struct Task {
     state: State,
     /// The thread's kernel stack, word-aligned. `None` for the boot
     /// thread, which runs on the stack the boot protocol handed over.
+    /// User threads own one too: it hosts their syscall frames and the
+    /// frames ticks relocate off the shared interrupt stack.
     stack: Option<Vec<u64>>,
     /// Where the parked frame sits on that stack, once the thread has
     /// been stopped at least once - or, for a fresh spawn, the synthetic
-    /// frame it starts from.
+    /// frame it starts from. User threads park on a frame inside their
+    /// own address space, so this address is only valid under that
+    /// space's page tables.
     saved_rsp: Option<usize>,
     /// Quanta consumed, for the boot journal.
     quanta: u64,
+    /// Page-table root the thread runs under: the kernel's for kernel
+    /// threads, the process's own once ring 3 exists.
+    address_space: u64,
+    /// Top of the kernel stack, the landing spot for syscall entry and
+    /// for interrupt frames relocated off the shared TSS stack.
+    kernel_rsp: usize,
+    /// What `exit` handed back, meaningful once the state is Done.
+    exit_code: i32,
 }
 
 /// The whole scheduler: the task table and the tick bookkeeping.
@@ -122,6 +140,8 @@ static PENDING_SLEEP: AtomicU64 = AtomicU64::new(0);
 static PENDING_EXIT: AtomicBool = AtomicBool::new(false);
 /// Data segment the boot protocol entered with, captured at init.
 static KERNEL_SS: AtomicU16 = AtomicU16::new(0);
+/// Page-table root of the thread that currently owns the CPU.
+static CURRENT_SPACE: AtomicU64 = AtomicU64::new(u64::MAX);
 
 // Parks one thread and resumes the next, in assembly terms.
 //
@@ -213,6 +233,14 @@ pub fn init() {
     }
     KERNEL_SS.store(ss, Ordering::Relaxed);
 
+    // The boot thread runs on the stack it is standing on, under the
+    // kernel's own tables - both become its landing zone when it first
+    // gets preempted.
+    let rsp: u64;
+    unsafe { core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nomem, nostack)) };
+    let kernel_space = vmem::kernel_pml4().expect("the scheduler boots after its page tables");
+    CURRENT_SPACE.store(kernel_space, Ordering::Relaxed);
+
     let mut s = SCHED.lock_irq();
     // The task table is a fixed-size resident of the heap: reserved once
     // at boot, it never reallocates, so the ktest heap baseline taken
@@ -225,6 +253,9 @@ pub fn init() {
         stack: None,
         saved_rsp: None,
         quanta: 0,
+        address_space: kernel_space,
+        kernel_rsp: rsp as usize,
+        exit_code: 0,
     });
     s.current = 0;
     s.quantum_left = QUANTUM_TICKS;
@@ -261,7 +292,7 @@ impl Scheduler {
     /// Tick bookkeeping, under the scheduler lock: wake due sleepers,
     /// then rotate when the quantum has expired. Returns the frame to
     /// resume, if the running thread loses the CPU.
-    fn tick(&mut self, frame_addr: usize) -> Option<usize> {
+    fn tick(&mut self, frame: &TrapFrame) -> Option<usize> {
         self.ticks += 1;
         let now = self.ticks;
         for task in &mut self.tasks {
@@ -279,20 +310,23 @@ impl Scheduler {
         // Nobody else ready: the interrupted thread keeps the CPU.
         let next = self.pick_next()?;
         let current = &mut self.tasks[self.current];
+        // A tick from ring 3 landed on the shared interrupt stack; the
+        // frame moves to the thread's own stack before it can be parked.
+        let frame_addr = idt::parked_frame_at(frame, current.kernel_rsp);
         current.state = State::Ready;
         current.saved_rsp = Some(frame_addr);
         current.quanta += 1;
         self.switch_to(next)
     }
 
-    /// Parks the running thread behind `frame_addr` and resumes the next.
+    /// Parks the running thread behind `frame` and resumes the next.
     ///
     /// The park trap serves yield, sleep and exit alike; which one
     /// applies comes from the pending flags the caller set before
     /// raising the trap. Consuming them here keeps the decision atomic
     /// with the park: a tick that lands between flag and trap picks up
     /// the same intent and parks correctly on its own.
-    fn park(&mut self, frame_addr: usize) -> Option<usize> {
+    fn park(&mut self, frame: &TrapFrame) -> Option<usize> {
         let next = match self.pick_next() {
             Some(next) => next,
             None => {
@@ -320,6 +354,7 @@ impl Scheduler {
             }
         };
         let current = &mut self.tasks[self.current];
+        let frame_addr = idt::parked_frame_at(frame, current.kernel_rsp);
         current.state = state;
         current.saved_rsp = Some(frame_addr);
         current.quanta += 1;
@@ -350,24 +385,36 @@ impl Scheduler {
             .saved_rsp
             .take()
             .expect("a ready thread always has a parked frame");
-        self.tasks[next].state = State::Running;
+        let next_task = &mut self.tasks[next];
+        next_task.state = State::Running;
+        // Address space: switch only when it actually changes. Kernel
+        // threads share one table, so kernel-to-kernel rotations cost no
+        // TLB drop at all.
+        let space = next_task.address_space;
+        if CURRENT_SPACE.load(Ordering::Relaxed) != space {
+            cr3_write(addr_of_frame(space).as_u64());
+            CURRENT_SPACE.store(space, Ordering::Relaxed);
+        }
+        // The syscall entry stub reads this to land on the right stack.
+        syscall::set_kernel_rsp(next_task.kernel_rsp);
         self.current = next;
         self.switches += 1;
         Some(rsp)
     }
 
-    /// Collects the stacks of finished threads for the caller to drop.
+    /// Collects the remains of finished threads for the caller to drop.
     ///
     /// The TCB stays in the table - ids must resolve for `join` - but
-    /// the 16 KiB of stack goes back to the heap. Runs under the lock,
-    /// yet touches no allocator: the drop happens in the caller.
-    fn take_dead_stacks(&mut self) -> Vec<Vec<u64>> {
+    /// the kernel stack and, for a dead user task, the whole address
+    /// space go back to their allocators. Runs under the lock, yet
+    /// touches no allocator: the drop happens in the caller.
+    fn take_dead_remains(&mut self) -> Vec<(Vec<u64>, u64)> {
         let mut dead = Vec::new();
         for task in &mut self.tasks {
             if task.state == State::Done
                 && let Some(stack) = task.stack.take()
             {
-                dead.push(stack);
+                dead.push((stack, task.address_space));
             }
         }
         dead
@@ -377,11 +424,10 @@ impl Scheduler {
 /// The timer's IRQ handler: re-arm the PIC, then maybe preempt.
 fn on_tick(frame: &TrapFrame, _cr2: u64) {
     pic::end_of_interrupt(pic::IRQ_TIMER);
-    let frame_addr = core::ptr::from_ref(frame) as usize;
     // The lock must drop before the resume: the next thread runs with
     // interrupts restored by its own saved rflags, and inheriting a held
     // scheduler lock would wedge the machine on its first scheduler call.
-    let next = SCHED.lock_irq().tick(frame_addr);
+    let next = SCHED.lock_irq().tick(frame);
     if let Some(next) = next {
         // Preemption: the abandoned tail of this handler stays parked on
         // the preempted thread's stack until it runs again.
@@ -391,8 +437,7 @@ fn on_tick(frame: &TrapFrame, _cr2: u64) {
 
 /// The park trap: the software interrupt behind yield, sleep and exit.
 fn on_park_trap(frame: &TrapFrame, _cr2: u64) {
-    let frame_addr = core::ptr::from_ref(frame) as usize;
-    let next = SCHED.lock_irq().park(frame_addr);
+    let next = SCHED.lock_irq().park(frame);
     if let Some(next) = next {
         unsafe { nivis_resume(next) };
     }
@@ -405,9 +450,9 @@ fn on_park_trap(frame: &TrapFrame, _cr2: u64) {
 /// top makes the thread look exactly like one that was preempted
 /// mid-flight, so the first resume needs no special case.
 pub fn spawn(name: &'static str, entry: Entry, arg: u64) -> Result<u64, SchedError> {
-    let mut stack = vec![0u64; STACK_WORDS];
+    let mut stack = vec![0u64; KERNEL_STACK_WORDS];
     let base = stack.as_ptr() as usize;
-    let top = base + STACK_WORDS * core::mem::size_of::<u64>();
+    let top = base + KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
     let (words, frame_addr) = idt::initial_frame_words(
         top,
         nivis_task_entry as unsafe extern "C" fn() as usize,
@@ -432,18 +477,82 @@ pub fn spawn(name: &'static str, entry: Entry, arg: u64) -> Result<u64, SchedErr
             stack: Some(stack),
             saved_rsp: Some(frame_addr),
             quanta: 0,
+            address_space: vmem::kernel_pml4().expect("threads live on the kernel's tables"),
+            kernel_rsp: top,
+            exit_code: 0,
         });
     }
     klog!("sched: spawn {} (id {})", name, id);
     Ok(id)
 }
 
+/// Everything [`spawn_user`] needs to raise a ring-3 task.
+///
+/// The caller (`user`) has already built the address space, mapped the
+/// program and synthesized its first frame inside the user stack; the
+/// scheduler only supplies the kernel-side life: a kernel stack for the
+/// syscall frames and a place in the rotation.
+pub struct UserTask {
+    pub name: &'static str,
+    /// Page-table root the task runs under, in frames.
+    pub address_space: u64,
+    /// Address of the synthetic first frame, valid only under the task's
+    /// own page tables - it lives on the user stack.
+    pub saved_rsp: usize,
+    /// The task's kernel stack, 16 KiB, handed over to the scheduler.
+    pub kernel_stack: Vec<u64>,
+}
+
+/// Raises a task that runs in ring 3 under its own address space.
+pub fn spawn_user(user: UserTask) -> Result<u64, SchedError> {
+    let kernel_rsp = user.kernel_stack.as_ptr() as usize + KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut s = SCHED.lock_irq();
+        s.tasks.push(Task {
+            id,
+            name: user.name,
+            state: State::Ready,
+            stack: Some(user.kernel_stack),
+            saved_rsp: Some(user.saved_rsp),
+            quanta: 0,
+            address_space: user.address_space,
+            kernel_rsp,
+            exit_code: 0,
+        });
+    }
+    klog!("sched: spawn {} (id {}, ring 3)", user.name, id);
+    Ok(id)
+}
+
+/// Ends the task that issued an `exit` syscall: marks it Done with its
+/// code, hands the CPU to the next thread and resumes it. Never returns
+/// on the exiting task's stack - its stub, frame and all, is abandoned
+/// until the sweep frees the stack it lives on.
+pub fn exit_from_syscall(frame_addr: usize, code: i32) -> ! {
+    let next = {
+        let mut s = SCHED.lock_irq();
+        let next =
+            s.pick_next().expect("sched: the last thread exited with nothing left to run");
+        let current_index = s.current;
+        let current = &mut s.tasks[current_index];
+        current.state = State::Done;
+        current.exit_code = code;
+        current.saved_rsp = Some(frame_addr);
+        current.quanta += 1;
+        s.switch_to(next)
+    };
+    // switch_to above guarantees a parked frame for the chosen thread.
+    unsafe { nivis_resume(next.expect("a chosen thread always has a parked frame")) }
+}
+
 /// Blocks the caller until the thread `id` reports Done.
 ///
 /// Spins between brief locked peeks: the target makes progress through
 /// preemption, and every unlock is a chance for the tick to rotate.
-/// On success, sweeps the stacks of everything already finished.
-pub fn join(id: u64) -> Result<(), SchedError> {
+/// On success, returns the exit code and sweeps the remains of
+/// everything already finished.
+pub fn join(id: u64) -> Result<i32, SchedError> {
     loop {
         {
             let mut s = SCHED.lock_irq();
@@ -451,12 +560,14 @@ pub fn join(id: u64) -> Result<(), SchedError> {
                 return Err(SchedError::NoSuchTask);
             };
             if task.state == State::Done {
-                let dead = s.take_dead_stacks();
+                let code = task.exit_code;
+                let dead = s.take_dead_remains();
                 drop(s);
-                // Freeing goes through the heap, and the heap is a plain
-                // preemptible lock: release the scheduler first.
-                drop(dead);
-                return Ok(());
+                // Freeing goes through the heap and the frame allocator,
+                // both plain preemptible locks: release the scheduler
+                // first, then hand everything back.
+                release_dead(dead);
+                return Ok(code);
             }
         }
         core::hint::spin_loop();
@@ -490,23 +601,49 @@ pub fn sleep_ticks(ticks: u64) {
     sweep();
 }
 
-/// Frees the stacks of finished threads, from task context only.
+/// Frees the remains of finished threads, from task context only.
 ///
 /// The tick and the park trap never touch the heap: they move finished
-/// stacks into the caller's hands and let whoever runs next in task
-/// context return them to the allocator, where a preempted holder can
-/// always make progress again.
+/// stacks and address spaces into the caller's hands and let whoever
+/// runs next in task context return them to their allocators, where a
+/// preempted holder can always make progress again.
 fn sweep() {
     let dead = {
         let mut s = SCHED.lock_irq();
-        s.take_dead_stacks()
+        s.take_dead_remains()
     };
-    drop(dead);
+    release_dead(dead);
+}
+
+/// Hands dead remains back: kernel stacks to the heap, address spaces
+/// that differ from the kernel's to the user ray.
+fn release_dead(dead: Vec<(Vec<u64>, u64)>) {
+    let kernel_space = vmem::kernel_pml4().unwrap_or(0);
+    for (stack, space) in dead {
+        drop(stack);
+        if space != kernel_space {
+            crate::user::release_space(space);
+        }
+    }
 }
 
 /// The tick counter: a wall the ktest checks can measure with.
 pub fn ticks() -> u64 {
     SCHED.lock_irq().ticks
+}
+
+/// The id of the thread that currently owns the CPU.
+pub fn current_id() -> u64 {
+    let s = SCHED.lock_irq();
+    s.tasks[s.current].id
+}
+
+/// Page-table root of the thread that currently owns the CPU, in frames.
+///
+/// The syscall dispatcher runs under the interrupted task's space, so
+/// its checked reads into user memory must walk these tables.
+pub fn current_space() -> u64 {
+    CURRENT_SPACE.load(Ordering::Relaxed)
 }
 
 /// Idle forever: interrupts on, CPU asleep between ticks.
