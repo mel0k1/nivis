@@ -348,11 +348,7 @@ fn free_table_below(frame: u64, level: u8, hhdm: u64) {
     };
     // The PML4's upper half points at the kernel's own tables: shared,
     // alive, never ours to free.
-    let entries = if level == 0 {
-        &table[0..256]
-    } else {
-        table
-    };
+    let entries = if level == 0 { &table[0..256] } else { table };
     for &entry in entries {
         if entry & 1 == 0 {
             continue; // not present
