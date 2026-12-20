@@ -1,0 +1,158 @@
+//! The process registry: everything a ring-3 task owns beyond its page
+//! tables - file descriptors, working directory, heap breaks.
+//!
+//! Roadmap phase 4, part 2. The scheduler's `Task` stays a bare thread:
+//! identity, stacks, parked frame. This registry holds the per-process
+//! state the syscall layer serves `open`, `read`, `fork` and friends
+//! from, keyed by the same task ids the scheduler hands out.
+//!
+//! Locking: a plain spinlock, task context only - the syscall dispatcher
+//! runs preemptible (interrupts on), so waiters always make progress.
+//! Nothing here is touched from interrupt handlers.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use nivis_core::frame::sync::SpinLock;
+
+/// Where a descriptor points: the console, or a ramfs node.
+#[derive(Clone, Copy)]
+pub enum Fd {
+    /// The serial console, split read-only (fd 0) and write-only (1, 2).
+    Console { readable: bool, writable: bool },
+    /// A file or directory in the ramfs, with its cursor.
+    Ramfs {
+        node: u64,
+        offset: u64,
+        writable: bool,
+        append: bool,
+    },
+}
+
+/// One process's kernel-visible state.
+pub struct Proc {
+    /// Descriptors by slot; `None` is a closed slot. 0-2 are the console.
+    pub fds: Vec<Option<Fd>>,
+    /// Current working directory, absolute without the leading slash
+    /// (the root is the empty string) - the form ramfs resolves from.
+    pub cwd: String,
+    /// The program break: the first byte past the heap's mapped pages.
+    pub brk: u64,
+    /// The break's floor: the initial value the loader handed over.
+    /// `brk` never moves below this, the image lives there.
+    pub brk_floor: u64,
+    /// Top of the mmap region: anonymous mappings grow down from just
+    /// below the stack, so the highest mmap address never meets `brk`.
+    pub mmap_top: u64,
+}
+
+/// Per-process state by scheduler task id.
+static PROCS: SpinLock<BTreeMap<u64, Proc>> = SpinLock::new(BTreeMap::new());
+
+/// Ceiling on open descriptors per process; musl asks for a limit of
+/// 1024 but opens nowhere near that. Keeping the table small keeps the
+/// `fork` clone cheap.
+pub const MAX_FDS: usize = 64;
+
+/// Creates the process entry for a freshly spawned task: three console
+/// descriptors, cwd at the root, heap break from the loader.
+pub fn create(id: u64, brk: u64) {
+    let mut procs = PROCS.lock();
+    procs.insert(
+        id,
+        Proc {
+            fds: vec_of_console(),
+            cwd: String::new(),
+            brk,
+            brk_floor: brk,
+            mmap_top: crate::user::mmap_region_top(),
+        },
+    );
+}
+
+/// Inserts a fully-formed entry - the `fork` child's cloned state -
+/// under an id the scheduler reserved up front.
+pub fn create_cloned(id: u64, proc: Proc) {
+    let mut procs = PROCS.lock();
+    procs.insert(id, proc);
+}
+
+/// Removes the entry of a dead process.
+pub fn release(id: u64) {
+    let mut procs = PROCS.lock();
+    procs.remove(&id);
+}
+
+/// Pre-allocates the registry's one permanent node.
+///
+/// A BTreeMap keeps its node once grown, empty or not. Warming it at
+/// boot - before any ktest heap baseline - makes it permanent kernel
+/// infrastructure, the same way the scheduler's task table reserve is.
+pub fn warm_up() {
+    create(u64::MAX, 0);
+    release(u64::MAX);
+}
+
+/// Runs `f` with mutable access to the process's state.
+pub fn with<R>(id: u64, f: impl FnOnce(&mut Proc) -> R) -> Option<R> {
+    let mut procs = PROCS.lock();
+    procs.get_mut(&id).map(f)
+}
+
+/// The console triplet: stdin readable, stdout and stderr writable.
+fn vec_of_console() -> Vec<Option<Fd>> {
+    vec![
+        Some(Fd::Console {
+            readable: true,
+            writable: false,
+        }),
+        Some(Fd::Console {
+            readable: false,
+            writable: true,
+        }),
+        Some(Fd::Console {
+            readable: false,
+            writable: true,
+        }),
+    ]
+}
+
+/// Lowest free descriptor slot at or above 3.
+pub fn next_fd(proc: &Proc) -> Option<usize> {
+    (3..MAX_FDS).find(|&slot| proc.fds.get(slot).is_none_or(|entry| entry.is_none()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_triplet_and_fd_scan() {
+        let mut proc = Proc {
+            fds: vec_of_console(),
+            cwd: String::new(),
+            brk: 0,
+            mmap_top: 0,
+        };
+        assert_eq!(next_fd(&proc), Some(3));
+        proc.fds.push(None);
+        proc.fds.push(None);
+        proc.fds.push(Some(Fd::Console {
+            readable: true,
+            writable: false,
+        }));
+        assert_eq!(next_fd(&proc), Some(3));
+        proc.fds[3] = Some(Fd::Console {
+            readable: true,
+            writable: false,
+        });
+        proc.fds[4] = Some(Fd::Console {
+            readable: true,
+            writable: false,
+        });
+        proc.fds[5] = None;
+        assert_eq!(next_fd(&proc), Some(5));
+    }
+}

@@ -112,6 +112,16 @@ struct Task {
     kernel_rsp: usize,
     /// What `exit` handed back, meaningful once the state is Done.
     exit_code: i32,
+    /// The task that spawned this one; zero for boot and kernel threads.
+    /// `wait4` walks this relation, so the registry keeps it primitive.
+    parent: u64,
+    /// Set by `wait4` when the parent collected the exit code: each
+    /// result is reported once, the way POSIX reaping works.
+    waited: bool,
+    /// The FS base this task set through `arch_prctl` - a libc's thread
+    /// pointer lives there, so every switch must put it back. Kernel
+    /// threads never touch FS and carry zero.
+    fs_base: u64,
 }
 
 /// The whole scheduler: the task table and the tick bookkeeping.
@@ -256,6 +266,9 @@ pub fn init() {
         address_space: kernel_space,
         kernel_rsp: rsp as usize,
         exit_code: 0,
+        parent: 0,
+        waited: false,
+        fs_base: 0,
     });
     s.current = 0;
     s.quantum_left = QUANTUM_TICKS;
@@ -397,6 +410,12 @@ impl Scheduler {
         }
         // The syscall entry stub reads this to land on the right stack.
         syscall::set_kernel_rsp(next_task.kernel_rsp);
+        // The thread pointer: musl hangs its TLS off FS, set once per
+        // process through arch_prctl - every switch must put it back.
+        let fs_base = next_task.fs_base;
+        if read_fs_base() != fs_base {
+            write_fs_base(fs_base);
+        }
         self.current = next;
         self.switches += 1;
         Some(rsp)
@@ -404,17 +423,17 @@ impl Scheduler {
 
     /// Collects the remains of finished threads for the caller to drop.
     ///
-    /// The TCB stays in the table - ids must resolve for `join` - but
-    /// the kernel stack and, for a dead user task, the whole address
-    /// space go back to their allocators. Runs under the lock, yet
-    /// touches no allocator: the drop happens in the caller.
-    fn take_dead_remains(&mut self) -> Vec<(Vec<u64>, u64)> {
+    /// The TCB stays in the table - ids must resolve for `join` and
+    /// `wait4` - but the kernel stack and, for a dead user task, the
+    /// whole address space go back to their allocators. Runs under the
+    /// lock, yet touches no allocator: the drop happens in the caller.
+    fn take_dead_remains(&mut self) -> Vec<(u64, Vec<u64>, u64)> {
         let mut dead = Vec::new();
         for task in &mut self.tasks {
             if task.state == State::Done
                 && let Some(stack) = task.stack.take()
             {
-                dead.push((stack, task.address_space));
+                dead.push((task.id, stack, task.address_space));
             }
         }
         dead
@@ -480,6 +499,9 @@ pub fn spawn(name: &'static str, entry: Entry, arg: u64) -> Result<u64, SchedErr
             address_space: vmem::kernel_pml4().expect("threads live on the kernel's tables"),
             kernel_rsp: top,
             exit_code: 0,
+            parent: 0,
+            waited: false,
+            fs_base: 0,
         });
     }
     klog!("sched: spawn {} (id {})", name, id);
@@ -503,11 +525,13 @@ pub struct UserTask {
     pub kernel_stack: Vec<u64>,
 }
 
-/// Raises a task that runs in ring 3 under its own address space.
-pub fn spawn_user(user: UserTask) -> Result<u64, SchedError> {
+/// Raises a task that runs in ring 3 under its own address space,
+/// under an id the caller reserved: the process registry entry must
+/// exist before the task can take its first tick, and both halves key
+/// off the same id.
+pub fn spawn_user_reserved(id: u64, user: UserTask, parent: u64) -> Result<u64, SchedError> {
     let kernel_rsp =
         user.kernel_stack.as_ptr() as usize + KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     {
         let mut s = SCHED.lock_irq();
         s.tasks.push(Task {
@@ -520,10 +544,58 @@ pub fn spawn_user(user: UserTask) -> Result<u64, SchedError> {
             address_space: user.address_space,
             kernel_rsp,
             exit_code: 0,
+            parent,
+            waited: false,
+            fs_base: 0,
         });
     }
     klog!("sched: spawn {} (id {}, ring 3)", user.name, id);
     Ok(id)
+}
+
+/// Registers a forked child whose context the syscall layer built,
+/// under an id taken from [`reserve_task_id`] in advance.
+///
+/// The caller (the `fork` handler) cloned the address space, duplicated
+/// the fd table, and parked a frame - a copy of the parent's syscall
+/// frame with `rax = 0` - on the child's own kernel stack. This call
+/// only joins the rotation.
+pub fn spawn_forked_reserved(
+    id: u64,
+    name: &'static str,
+    address_space: u64,
+    saved_rsp: usize,
+    kernel_stack: Vec<u64>,
+    parent: u64,
+    fs_base: u64,
+) -> Result<u64, SchedError> {
+    let kernel_rsp =
+        kernel_stack.as_ptr() as usize + KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
+    {
+        let mut s = SCHED.lock_irq();
+        s.tasks.push(Task {
+            id,
+            name,
+            state: State::Ready,
+            stack: Some(kernel_stack),
+            saved_rsp: Some(saved_rsp),
+            quanta: 0,
+            address_space,
+            kernel_rsp,
+            exit_code: 0,
+            parent,
+            waited: false,
+            fs_base,
+        });
+    }
+    klog!("sched: fork child {} (parent {})", id, parent);
+    Ok(id)
+}
+
+/// Reserves the next task id without creating the task: the `fork`
+/// handler builds the child's registry entry before the child can run.
+pub fn reserve_task_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// Ends the task that issued an `exit` syscall: marks it Done with its
@@ -576,6 +648,53 @@ pub fn join(id: u64) -> Result<i32, SchedError> {
     }
 }
 
+/// The POSIX `wait4` tail: collect one child's exit status.
+///
+/// `pid` >= 0 names a child; -1 means any of them. The caller sleeps a
+/// tick between peeks, so the shell's wait is a cooperative poll, not
+/// a spin - every peek costs one quantum at most. Results are reported
+/// once, tracked by the `waited` flag; children nobody waits for are
+/// still swept by the next sweep from any task.
+///
+/// `Err(NoSuchTask)` maps to ECHILD, the only error a shell cares about.
+pub fn wait4(pid: i64) -> Result<(u64, i32), SchedError> {
+    loop {
+        let mut reaped = None;
+        let mut alive = false;
+        {
+            let mut s = SCHED.lock_irq();
+            let me = s.tasks[s.current].id;
+            // One pass: reap a finished child, or learn there is none.
+            for task in s.tasks.iter_mut() {
+                if task.parent != me || (pid >= 0 && task.id != pid as u64) {
+                    continue;
+                }
+                if task.state == State::Done && !task.waited {
+                    reaped = Some((task.id, task.exit_code));
+                    task.waited = true;
+                    break;
+                }
+                if task.state != State::Done {
+                    alive = true;
+                }
+            }
+        }
+        if let Some((id, code)) = reaped {
+            // Sweep outside the lock: freeing rides the preemptible
+            // allocator locks, like every other task-context drop.
+            release_dead({
+                let mut s = SCHED.lock_irq();
+                s.take_dead_remains()
+            });
+            return Ok((id, code));
+        }
+        if !alive {
+            return Err(SchedError::NoSuchTask);
+        }
+        sleep_ticks(1);
+    }
+}
+
 /// Gives the CPU up; the caller comes back after everyone had a turn.
 pub fn yield_now() {
     unsafe {
@@ -618,11 +737,13 @@ fn sweep() {
 }
 
 /// Hands dead remains back: kernel stacks to the heap, address spaces
-/// that differ from the kernel's to the user ray.
-fn release_dead(dead: Vec<(Vec<u64>, u64)>) {
+/// that differ from the kernel's to the user ray, process state to the
+/// registry.
+fn release_dead(dead: Vec<(u64, Vec<u64>, u64)>) {
     let kernel_space = vmem::kernel_pml4().unwrap_or(0);
-    for (stack, space) in dead {
+    for (id, stack, space) in dead {
         drop(stack);
+        crate::proc::release(id);
         if space != kernel_space {
             crate::user::release_space(space);
         }
@@ -640,6 +761,81 @@ pub fn current_id() -> u64 {
     s.tasks[s.current].id
 }
 
+/// The id of the task that spawned the current one; zero for tasks the
+/// kernel spawned itself.
+pub fn current_parent() -> u64 {
+    let s = SCHED.lock_irq();
+    s.tasks[s.current].parent
+}
+
+/// The static journal label of the task that currently owns the CPU.
+pub fn current_name() -> &'static str {
+    let s = SCHED.lock_irq();
+    s.tasks[s.current].name
+}
+
+/// MSR of the FS base, the x86-64 thread pointer register.
+const MSR_FS_BASE: u32 = 0xc000_0100;
+
+fn read_fs_base() -> u64 {
+    nivis_core::frame::read_msr(MSR_FS_BASE)
+}
+
+fn write_fs_base(value: u64) {
+    nivis_core::frame::write_msr(MSR_FS_BASE, value);
+}
+
+/// Records the thread pointer the calling task just set through
+/// `arch_prctl`, so context switches can restore it.
+pub fn set_current_fs_base(value: u64) {
+    write_fs_base(value);
+    let mut s = SCHED.lock_irq();
+    let current = s.current;
+    s.tasks[current].fs_base = value;
+}
+
+/// The thread pointer of the task that currently owns the CPU - the
+/// fork child inherits it, TLS and all.
+pub fn current_fs_base() -> u64 {
+    let s = SCHED.lock_irq();
+    s.tasks[s.current].fs_base
+}
+
+/// Swaps the current task's address space for `execve`, returning the
+/// abandoned root for the caller to free.
+///
+/// The new first frame must already be built (the loader's synthetic
+/// frame on the new user stack). The kernel stack stays: the syscall
+/// frame below the top is abandoned, and the next entry or park starts
+/// from the top again, so nothing stale is ever resumed.
+pub fn exec_replace(space: u64, saved_rsp: usize) -> u64 {
+    let old = {
+        let mut s = SCHED.lock_irq();
+        let current = s.current;
+        let task = &mut s.tasks[current];
+        let old = task.address_space;
+        task.address_space = space;
+        task.saved_rsp = Some(saved_rsp);
+        old
+    };
+    cr3_write(addr_of_frame(space).as_u64());
+    CURRENT_SPACE.store(space, Ordering::Relaxed);
+    old
+}
+
+/// Jumps straight into a parked frame - the tail of a successful
+/// `execve`: the old image's syscall frame is abandoned on the kernel
+/// stack, and the new image's first frame is resumed in its place.
+///
+/// # Safety
+///
+/// `saved_rsp` must point at a frame built by the loader on the new
+/// address space's user stack, with that space already installed by
+/// [`exec_replace`].
+pub unsafe fn resume_now(saved_rsp: usize) -> ! {
+    unsafe { nivis_resume(saved_rsp) }
+}
+
 /// Page-table root of the thread that currently owns the CPU, in frames.
 ///
 /// The syscall dispatcher runs under the interrupted task's space, so
@@ -651,10 +847,13 @@ pub fn current_space() -> u64 {
 /// Idle forever: interrupts on, CPU asleep between ticks.
 ///
 /// No ready thread means nothing to schedule; the tick handler returns
-/// without switching and the CPU goes back to sleep.
+/// without switching and the CPU goes back to sleep. Every pass also
+/// sweeps whatever finished while nobody was looking - an exited shell
+/// hands back its stacks and address space from here.
 pub fn run_idle() -> ! {
     enable_interrupts();
     loop {
+        sweep();
         halt_until_interrupt();
     }
 }

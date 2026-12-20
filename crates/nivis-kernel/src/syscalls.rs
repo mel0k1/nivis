@@ -1,0 +1,991 @@
+//! The Linux ABI surface: the syscall dispatcher and its handlers.
+//!
+//! Roadmap phase 4, part 2 turns the part-1 skeleton into a table a real
+//! static binary can live on: file descriptors over the ramfs (`openat`,
+//! `read`, `write`, `writev`, `lseek`, `getdents64`, `close`), process
+//! memory (`brk`, anonymous `mmap`/`munmap`), and the process lifecycle
+//! (`fork` with a copied address space, `wait4` to collect it). The
+//! identity calls a libc startup expects - uid/gid, uname, the signal
+//! stubs - answer honestly or with the POSIX-equivalent no-op, so musl
+//! never sees a hard failure where Linux would succeed.
+//!
+//! # The dispatcher runs preemptible
+//!
+//! Part 1 ran every handler with interrupts off, because a syscall frame
+//! was assumed too fragile to interrupt. With `fork` and the fd table
+//! the handlers need the heap, and heap locks are only safe from
+//! preemptible context - so the dispatcher turns interrupts on first
+//! thing. A tick landing mid-handler parks the interrupted continuation
+//! on the task's kernel stack exactly like a preempted kernel thread:
+//! the Rust locals stay put, the handler finishes on resume, and the
+//! result still lands in the same TrapFrame. The kernel-mode interrupt
+//! frame never touches the TSS stack, so nothing needs relocating.
+//!
+//! User pointers are still only ever dereferenced through
+//! [`crate::user::copy_from_user`]/[`copy_to_user`] - page translations
+//! of the task's own tables, a hostile pointer costs an errno.
+
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use nivis_abi::error::AbiError;
+use nivis_abi::syscall::{arch, fcntl_cmd, number, open_flags, prot_flags};
+use nivis_core::frame::Serial;
+use nivis_core::frame::VirtAddr;
+use nivis_core::frame::idt::TrapFrame;
+use nivis_core::mm::paging::{Flags, Mapper};
+use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
+
+use crate::klog;
+use crate::proc::{self, Fd, Proc};
+use crate::ramfs;
+use crate::sched;
+use crate::user;
+use crate::vmem::checked_backend;
+
+/// Path bytes one syscall may carry; ramfs paths are short and honest.
+const PATH_CAP: usize = 512;
+/// Per-call byte budget on the kernel stack for user transfers.
+const TRANSFER_CAP: usize = 1024;
+/// The `getdents64` stage buffer: one 2 KiB scoop per call, the same
+/// size musl's readdir uses internally.
+const DIRENT_BUF: usize = 2048;
+/// Highest iovec count per `writev`; musl's stdio sends one or two.
+const IOV_MAX: usize = 16;
+/// Anonymous mappings and the brk heap live at or above this line: the
+/// program image and its bss stay untouchable by either side.
+const MMAP_FLOOR: u64 = 16 * 1024 * 1024;
+/// whence values of `lseek`.
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
+
+fn neg(err: AbiError) -> i64 {
+    -(err.errno() as i64)
+}
+
+/// The Rust half of the `syscall` entry. The frame stub hands over the
+/// full register image; results go back in `rax`.
+///
+/// # Safety contract
+///
+/// Runs on the interrupted task's kernel stack, interrupts on (see the
+/// module header): allocation, plain locks and blocking waits are all
+/// allowed, preemption included. `exit` never returns - it hands the
+/// task to the scheduler as Done and lets the round-robin carry on.
+#[unsafe(no_mangle)]
+extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
+    let frame = unsafe { &mut *frame };
+    // Preemptible from here on: see the module header for why this is
+    // safe and why the heap demands it.
+    unsafe { core::arch::asm!("sti", options(nostack)) };
+
+    frame.rax = match frame.rax {
+        number::READ => sys_read(frame),
+        number::WRITE => sys_write(frame),
+        number::OPEN => sys_open(frame),
+        number::OPENAT => sys_openat(frame),
+        number::CLOSE => sys_close(frame),
+        number::LSEEK => sys_lseek(frame),
+        number::MMAP => sys_mmap(frame),
+        number::MPROTECT => 0, // rights are already per-page; nothing to change
+        number::MUNMAP => sys_munmap(frame),
+        number::BRK => sys_brk(frame),
+        number::RT_SIGACTION | number::RT_SIGPROCMASK => 0, // signals: accepted, never delivered
+        number::IOCTL => neg(AbiError::NotATty),
+        number::WRITEV => sys_writev(frame),
+        number::GETUID | number::GETEUID | number::GETGID | number::GETEGID => 0,
+        number::DUP2 => sys_dup2(frame),
+        number::STAT | number::LSTAT => sys_stat(frame),
+        number::EXECVE => sys_execve(frame),
+        number::SETUID | number::SETGID => 0, // single-user: nobody to drop
+        number::ARCH_PRCTL => sys_arch_prctl(frame),
+        number::FORK => sys_fork(frame),
+        number::UNAME => sys_uname(frame),
+        number::FCNTL => sys_fcntl(frame),
+        number::GETCWD => sys_getcwd(frame),
+        number::CHDIR => sys_chdir(frame),
+        number::GETPID => sched::current_id() as i64,
+        number::GETPPID => sched::current_parent() as i64,
+        number::GETDENTS64 => sys_getdents64(frame),
+        number::WAIT4 => sys_wait4(frame),
+        number::SET_TID_ADDRESS => sched::current_id() as i64,
+        number::EXIT | number::EXIT_GROUP => {
+            // The code is an int in rdi; the exit path never returns on
+            // this stack - the scheduler resumes someone else from here.
+            sched::exit_from_syscall(core::ptr::from_ref(frame) as usize, frame.rdi as i32);
+        }
+        _ => neg(AbiError::NotImplemented),
+    } as u64;
+}
+
+/// Looks up the descriptor of the calling task, cloned out of the table.
+fn fd_of(fd: u64) -> Option<Fd> {
+    proc::with(sched::current_id(), |p| {
+        p.fds
+            .get(fd as usize)
+            .and_then(|entry| entry.as_ref())
+            .copied()
+    })
+    .flatten()
+}
+
+/// Reads `count` bytes from a path string in user memory, up to the
+/// first NUL. Non-UTF-8 and overlong paths are the caller's errno.
+fn user_path(ptr: u64) -> Result<String, AbiError> {
+    if ptr == 0 {
+        return Err(AbiError::InvalidArgument);
+    }
+    let mut stage = [0u8; PATH_CAP + 1];
+    let copied = user::copy_from_user(ptr, &mut stage);
+    let len = stage[..copied]
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or(AbiError::InvalidArgument)?;
+    core::str::from_utf8(&stage[..len])
+        .map(|s| s.to_string())
+        .map_err(|_| AbiError::InvalidArgument)
+}
+
+/// `read(fd, buf, count)`: console bytes or file bytes.
+fn sys_read(frame: &TrapFrame) -> i64 {
+    let (fd, buf, count) = (frame.rdi, frame.rsi, frame.rdx);
+    if count == 0 {
+        return 0;
+    }
+    let len = core::cmp::min(count as usize, TRANSFER_CAP);
+    match fd_of(fd) {
+        Some(Fd::Console { readable: true, .. }) => read_console(len, buf),
+        Some(Fd::Ramfs { node, offset, .. }) => {
+            if ramfs::is_dir(node) == Some(true) {
+                return neg(AbiError::IsADirectory);
+            }
+            let mut stage = vec![0u8; len];
+            let got = ramfs::read_at(node, offset, &mut stage);
+            let moved = user::copy_to_user(buf, &stage[..got]);
+            if moved != got {
+                return neg(AbiError::InvalidArgument);
+            }
+            advance_cursor(fd, got as u64);
+            got as i64
+        }
+        _ => neg(AbiError::BadFileDescriptor),
+    }
+}
+
+/// Console input: drain what the UART holds, echo it like a terminal,
+/// translate CR into NL. Blocks between ticks until something arrives.
+fn read_console(len: usize, buf: u64) -> i64 {
+    let serial = Serial::com1();
+    let mut stage = vec![0u8; len];
+    let mut got = 0;
+    loop {
+        while got < len
+            && let Some(byte) = serial.try_read_byte()
+        {
+            let byte = if byte == b'\r' { b'\n' } else { byte };
+            serial.write_byte(byte); // terminal echo
+            klog::console_record(&[byte]);
+            stage[got] = byte;
+            got += 1;
+        }
+        if got > 0 {
+            let moved = user::copy_to_user(buf, &stage[..got]);
+            if moved != got {
+                return neg(AbiError::InvalidArgument);
+            }
+            return got as i64;
+        }
+        sched::sleep_ticks(1);
+    }
+}
+
+/// Moves the file cursor of an open descriptor forward.
+fn advance_cursor(fd: u64, delta: u64) {
+    proc::with(sched::current_id(), |p| {
+        if let Some(Some(Fd::Ramfs { offset, .. })) = p.fds.get_mut(fd as usize) {
+            *offset += delta;
+        }
+    });
+}
+
+/// `write(fd, buf, count)`: console bytes or file bytes.
+fn sys_write(frame: &TrapFrame) -> i64 {
+    let (fd, buf, count) = (frame.rdi, frame.rsi, frame.rdx);
+    if count == 0 {
+        return 0;
+    }
+    let len = core::cmp::min(count as usize, TRANSFER_CAP);
+    let mut stage = [0u8; TRANSFER_CAP];
+    let copied = user::copy_from_user(buf, &mut stage[..len]);
+    if copied == 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    write_fd(fd, &stage[..copied])
+}
+
+/// Shared write tail of `write` and `writev`.
+fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
+    match fd_of(fd) {
+        Some(Fd::Console { writable: true, .. }) => {
+            Serial::com1().write_bytes(bytes);
+            klog::console_record(bytes);
+            bytes.len() as i64
+        }
+        Some(Fd::Ramfs {
+            node,
+            writable: true,
+            append,
+            ..
+        }) => {
+            // Writing a directory is EISDIR in Linux, and musl's stdio
+            // would retry a zero-byte write forever otherwise.
+            if ramfs::is_dir(node) == Some(true) {
+                return neg(AbiError::IsADirectory);
+            }
+            // Appends land at the end of file and move the cursor there;
+            // plain writes go to wherever the cursor sits.
+            let mut at = 0u64;
+            proc::with(sched::current_id(), |p| {
+                if let Some(Some(Fd::Ramfs { offset, .. })) = p.fds.get_mut(fd as usize) {
+                    if append {
+                        *offset = ramfs::size(node).unwrap_or(0);
+                    }
+                    at = *offset;
+                }
+            });
+            let moved = ramfs::write_at(node, at, bytes);
+            advance_cursor(fd, moved as u64);
+            moved as i64
+        }
+        _ => neg(AbiError::BadFileDescriptor),
+    }
+}
+
+/// `writev(fd, iov, iovcnt)`: gather scattered buffers into one stream.
+fn sys_writev(frame: &TrapFrame) -> i64 {
+    let (fd, iov, iovcnt) = (frame.rdi, frame.rsi, frame.rdx as usize);
+    if iovcnt == 0 || iovcnt > IOV_MAX {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut table = [0u8; IOV_MAX * 16];
+    let copied = user::copy_from_user(iov, &mut table[..iovcnt * 16]);
+    if copied != iovcnt * 16 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut moved_total = 0i64;
+    let mut stage = [0u8; TRANSFER_CAP];
+    for pair in table[..iovcnt * 16].as_chunks::<16>().0 {
+        let base = u64::from_le_bytes(pair[0..8].try_into().expect("chunk is 16 bytes"));
+        let len = u64::from_le_bytes(pair[8..16].try_into().expect("chunk is 16 bytes")) as usize;
+        if len == 0 {
+            continue;
+        }
+        let slice = core::cmp::min(len, TRANSFER_CAP);
+        let got = user::copy_from_user(base, &mut stage[..slice]);
+        if got == 0 {
+            return neg(AbiError::InvalidArgument);
+        }
+        let moved = write_fd(fd, &stage[..got]);
+        if moved < 0 {
+            return if moved_total > 0 { moved_total } else { moved };
+        }
+        moved_total += moved;
+    }
+    moved_total
+}
+
+/// `openat`/`open`: ramfs paths, with create and truncate.
+/// `open(path, flags, mode)`: musl prefers this form over `openat` on
+/// x86-64, so it - not `openat` - is the call real binaries send.
+fn sys_open(frame: &TrapFrame) -> i64 {
+    open_common(frame.rdi, frame.rsi)
+}
+
+/// `openat(dirfd, path, flags, mode)`: the relative form.
+fn sys_openat(frame: &TrapFrame) -> i64 {
+    open_common(frame.rsi, frame.rdx)
+}
+
+fn open_common(path_ptr: u64, flags: u64) -> i64 {
+    let Ok(path) = user_path(path_ptr) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let accmode = flags & open_flags::O_ACCMODE;
+    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
+    let full = ramfs::join(&cwd, &path);
+
+    let node = match ramfs::lookup("", &full) {
+        Ok(node) => node,
+        Err(ramfs::RamFsError::NotFound) if flags & open_flags::O_CREAT != 0 => {
+            match ramfs::open_or_create(&full) {
+                Ok(node) => node,
+                Err(ramfs::RamFsError::AlreadyExists) => return neg(AbiError::FileExists),
+                Err(_) => return neg(AbiError::NoSuchEntry),
+            }
+        }
+        Err(ramfs::RamFsError::NotFound) => return neg(AbiError::NoSuchEntry),
+        Err(_) => return neg(AbiError::InvalidArgument),
+    };
+
+    if flags & open_flags::O_DIRECTORY != 0 && ramfs::is_dir(node) != Some(true) {
+        return neg(AbiError::NotADirectory);
+    }
+    if flags & open_flags::O_TRUNC != 0 && ramfs::is_dir(node) == Some(false) {
+        ramfs::truncate(node);
+    }
+
+    let fd = proc::with(sched::current_id(), |p| proc::next_fd(p)).flatten();
+    let Some(fd) = fd else {
+        return neg(AbiError::NotPermitted); // EMFILE: the table is full
+    };
+    let opened = Fd::Ramfs {
+        node,
+        offset: 0,
+        writable: accmode != open_flags::O_RDONLY,
+        append: flags & open_flags::O_APPEND != 0,
+    };
+    insert_fd(fd, opened);
+    fd as i64
+}
+
+/// Puts `opened` into slot `fd`, growing the table if needed.
+fn insert_fd(fd: usize, opened: Fd) {
+    proc::with(sched::current_id(), |p| {
+        if fd >= p.fds.len() {
+            p.fds.resize(fd + 1, None);
+        }
+        p.fds[fd] = Some(opened);
+    });
+}
+
+/// `close(fd)`: the console triplet stays installed, everything else
+/// goes. Closing an open descriptor twice is a clean EBADF.
+fn sys_close(frame: &TrapFrame) -> i64 {
+    let fd = frame.rdi as usize;
+    if fd < 3 {
+        return 0;
+    }
+    proc::with(sched::current_id(), |p| {
+        fd < p.fds.len() && p.fds[fd].is_some()
+    })
+    .unwrap_or(false);
+    let closed = proc::with(sched::current_id(), |p| {
+        if fd < p.fds.len() && p.fds[fd].is_some() {
+            p.fds[fd] = None;
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if closed {
+        0
+    } else {
+        neg(AbiError::BadFileDescriptor)
+    }
+}
+
+/// `lseek(fd, offset, whence)`: files only, the console is a pipe.
+fn sys_lseek(frame: &TrapFrame) -> i64 {
+    let (fd, offset, whence) = (frame.rdi, frame.rsi as i64, frame.rdx);
+    match fd_of(fd) {
+        Some(Fd::Ramfs { node, .. }) => {
+            let base = match whence {
+                SEEK_SET => 0,
+                SEEK_CUR => cursor_of(fd),
+                SEEK_END => ramfs::size(node).unwrap_or(0) as i64,
+                _ => return neg(AbiError::InvalidArgument),
+            };
+            let target = base + offset;
+            if target < 0 {
+                return neg(AbiError::InvalidArgument);
+            }
+            set_cursor(fd, target as u64);
+            target
+        }
+        Some(Fd::Console { .. }) => neg(AbiError::IllegalSeek),
+        _ => neg(AbiError::BadFileDescriptor),
+    }
+}
+
+fn cursor_of(fd: u64) -> i64 {
+    proc::with(sched::current_id(), |p| {
+        matches!(p.fds.get(fd as usize), Some(Some(Fd::Ramfs { .. }))).then(|| {
+            match p.fds[fd as usize] {
+                Some(Fd::Ramfs { offset, .. }) => offset as i64,
+                _ => 0,
+            }
+        })
+    })
+    .flatten()
+    .unwrap_or(0)
+}
+
+fn set_cursor(fd: u64, value: u64) {
+    proc::with(sched::current_id(), |p| {
+        if let Some(Some(Fd::Ramfs { offset, .. })) = p.fds.get_mut(fd as usize) {
+            *offset = value;
+        }
+    });
+}
+
+/// `dup2(old, new)`: a copy of the descriptor, the fork machinery's
+/// bread and butter for shell redirections.
+fn sys_dup2(frame: &TrapFrame) -> i64 {
+    let (old, new) = (frame.rdi as usize, frame.rsi as usize);
+    if new >= proc::MAX_FDS {
+        return neg(AbiError::InvalidArgument);
+    }
+    let Some(existing) = fd_of(old as u64) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    insert_fd(new, existing);
+    new as i64
+}
+
+/// `fork()`: a private copy of everything - address space, descriptors,
+/// memory layout - and a child that returns 0 where the parent sees the
+/// child's id.
+fn sys_fork(frame: &TrapFrame) -> i64 {
+    let parent_id = sched::current_id();
+    let parent_space = sched::current_space();
+    let name = sched::current_name();
+
+    let Ok(child_space) = user::clone_space(parent_space) else {
+        return neg(AbiError::OutOfMemory);
+    };
+    let snapshot = proc::with(parent_id, |p| {
+        (p.fds.clone(), p.cwd.clone(), p.brk, p.brk_floor, p.mmap_top)
+    });
+    let Some((fds, cwd, brk, brk_floor, mmap_top)) = snapshot else {
+        user::release_space(child_space);
+        return neg(AbiError::BadFileDescriptor);
+    };
+
+    // The id is reserved before anything depends on it: once the task is
+    // in the table the tick can run it, and the child's first syscall
+    // looks up its registry entry by id.
+    let id = sched::reserve_task_id();
+    proc::create_cloned(
+        id,
+        Proc {
+            fds,
+            cwd,
+            brk,
+            brk_floor,
+            mmap_top,
+        },
+    );
+
+    // The child starts as a copy of the parent's syscall frame, parked
+    // on its own kernel stack, with rax = 0: `nivis_resume` pops it and
+    // the child returns from fork in ring 3 without any special path.
+    let stack = vec![0u64; sched::KERNEL_STACK_WORDS];
+    let top = stack.as_ptr() as usize + sched::KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
+    let frame_addr = top - core::mem::size_of::<TrapFrame>();
+    unsafe {
+        core::ptr::write(frame_addr as *mut TrapFrame, *frame);
+        (*(frame_addr as *mut TrapFrame)).rax = 0;
+    }
+
+    let fs_base = sched::current_fs_base();
+    if sched::spawn_forked_reserved(id, name, child_space, frame_addr, stack, parent_id, fs_base)
+        .is_err()
+    {
+        proc::release(id);
+        user::release_space(child_space);
+        return neg(AbiError::TryAgain);
+    }
+    id as i64
+}
+
+/// `mmap(addr, len, prot, flags, fd, off)`: anonymous pages only, the
+/// region grows down from below the process stack.
+///
+/// A fixed mapping must be page-aligned, clear of the image and the
+/// heap, inside the lower half. A free pick slides `mmap_top` down and
+/// remembers it, so later mappings and `brk` never meet. Every fresh
+/// frame is zeroed - the allocator recycles, Linux promises zeros.
+fn sys_mmap(frame: &TrapFrame) -> i64 {
+    let (addr, len, prot, flags, fd) = (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
+    if len == 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let anonymous = flags & prot_flags::MAP_ANONYMOUS != 0 || fd == u64::MAX;
+    if !anonymous {
+        // File-backed mappings wait for a phase with real demand.
+        return neg(AbiError::NotImplemented);
+    }
+    let span = len.next_multiple_of(FRAME_SIZE);
+    let stack_base = user::mmap_region_top();
+    let fixed = flags & prot_flags::MAP_FIXED != 0;
+
+    let layout = proc::with(sched::current_id(), |p| (p.brk_floor, p.brk, p.mmap_top));
+    let Some((brk_floor, brk, mmap_top)) = layout else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+
+    let start = if fixed {
+        // The heap manager guards its trimmed break region with a
+        // PROT_NONE fixed mapping - the floor is the image's end, not
+        // the live break, so freed heap pages stay reachable by design.
+        let ok = addr % FRAME_SIZE == 0
+            && addr >= MMAP_FLOOR
+            && addr >= brk_floor
+            && addr.checked_add(span).is_some_and(|end| end <= stack_base);
+        if !ok {
+            return neg(AbiError::InvalidArgument);
+        }
+        addr
+    } else {
+        let cur = (mmap_top - span) & !(FRAME_SIZE - 1);
+        if cur < MMAP_FLOOR || cur < brk {
+            return neg(AbiError::OutOfMemory);
+        }
+        cur
+    };
+
+    let mut rights = Flags::USER;
+    if prot & prot_flags::PROT_WRITE != 0 {
+        rights = rights.union(Flags::WRITABLE);
+    }
+    if prot & prot_flags::PROT_EXEC == 0 {
+        rights = rights.union(Flags::NO_EXECUTE);
+    }
+
+    let hhdm = crate::vmem::hhdm_offset();
+    let mut backend = checked_backend();
+    let mut mapper = Mapper::at_root(&mut backend, sched::current_space());
+    let mut mapped: Vec<u64> = Vec::new();
+    for page in (start..start + span).step_by(FRAME_SIZE as usize) {
+        let Ok(new) = user::alloc_frame() else {
+            rollback(&mut mapper, &mut mapped);
+            return neg(AbiError::OutOfMemory);
+        };
+        match mapper.map_frame(VirtAddr::new(page), new, rights) {
+            Ok(()) => {
+                if let Ok(bytes) = nivis_core::frame::phys_slice_mut::<u8>(
+                    addr_of_frame(new),
+                    FRAME_SIZE as usize,
+                    hhdm,
+                ) {
+                    bytes.fill(0);
+                }
+                mapped.push(page);
+            }
+            Err(_) => {
+                user::free_frame(new);
+                rollback(&mut mapper, &mut mapped);
+                return neg(AbiError::OutOfMemory);
+            }
+        }
+    }
+    if !fixed {
+        proc::with(sched::current_id(), |p| p.mmap_top = start);
+    }
+    start as i64
+}
+
+/// Gives back the pages a failed `mmap` already laid down.
+fn rollback(mapper: &mut Mapper<'_>, mapped: &mut Vec<u64>) {
+    for page in mapped.drain(..) {
+        if let Ok(phys) = mapper.translate(VirtAddr::new(page))
+            && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
+        {
+            user::free_frame(phys.as_u64() / FRAME_SIZE);
+        }
+    }
+}
+
+/// `wait4(pid, status, options, rusage)`: collect one child's exit.
+///
+/// The options and rusage arguments are ignored - no signals, no
+/// accounting yet - and the status is the classic `(code << 8)` word
+/// musl decodes. Blocking waits sleep a tick between peeks.
+fn sys_wait4(frame: &TrapFrame) -> i64 {
+    let (pid, status_ptr) = (frame.rdi as i64, frame.rsi);
+    match sched::wait4(pid) {
+        Ok((id, code)) => {
+            if status_ptr != 0 {
+                let word = (code as u32) << 8;
+                let bytes = word.to_le_bytes();
+                if user::copy_to_user(status_ptr, &bytes) != bytes.len() {
+                    return neg(AbiError::InvalidArgument);
+                }
+            }
+            id as i64
+        }
+        Err(_) => neg(AbiError::NoChildProcess),
+    }
+}
+
+/// `munmap(addr, len)`: give the pages and their frames back.
+fn sys_munmap(frame: &TrapFrame) -> i64 {
+    let (addr, len) = (frame.rdi, frame.rdx);
+    if addr % FRAME_SIZE != 0 || len == 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let span = len.next_multiple_of(FRAME_SIZE);
+    if addr < MMAP_FLOOR
+        || addr
+            .checked_add(span)
+            .is_none_or(|end| end > user::mmap_region_top())
+    {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut backend = checked_backend();
+    let mut mapper = Mapper::at_root(&mut backend, sched::current_space());
+    for page in (addr..addr + span).step_by(FRAME_SIZE as usize) {
+        if let Ok(phys) = mapper.translate(VirtAddr::new(page))
+            && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
+        {
+            user::free_frame(phys.as_u64() / FRAME_SIZE);
+        }
+    }
+    0
+}
+
+/// `brk(addr)`: the program break, page-granular under the hood.
+///
+/// Zero asks for the current break; growth maps and zeroes pages, the
+/// shrink unmaps and frees them. The floor - the image's last page -
+/// and the mmap region's lowest address bound both directions.
+fn sys_brk(frame: &TrapFrame) -> i64 {
+    let want = frame.rdi;
+    proc::with(sched::current_id(), |p| {
+        if want == 0 {
+            return p.brk as i64;
+        }
+        if want <= p.brk_floor || want >= p.mmap_top {
+            return p.brk as i64; // refusal keeps the old break, like Linux
+        }
+        let cur = p.brk;
+        let (grow_from, grow_to) = if want > cur {
+            (
+                cur.next_multiple_of(FRAME_SIZE),
+                want.next_multiple_of(FRAME_SIZE),
+            )
+        } else {
+            (
+                want.next_multiple_of(FRAME_SIZE),
+                cur.next_multiple_of(FRAME_SIZE),
+            )
+        };
+        let mut backend = checked_backend();
+        let mut mapper = Mapper::at_root(&mut backend, sched::current_space());
+        let mut ok = true;
+        if want > cur {
+            let hhdm = crate::vmem::hhdm_offset();
+            for page in (grow_from..grow_to).step_by(FRAME_SIZE as usize) {
+                let Some(new) = user::alloc_frame().ok() else {
+                    ok = false;
+                    break;
+                };
+                let mapped = mapper.map_frame(
+                    VirtAddr::new(page),
+                    new,
+                    Flags::USER.union(Flags::WRITABLE).union(Flags::NO_EXECUTE),
+                );
+                if mapped.is_err() {
+                    user::free_frame(new);
+                    ok = false;
+                    break;
+                }
+                // A recycled frame carries its old contents; the brk
+                // region must read as zeros, like Linux's.
+                if let Ok(bytes) = nivis_core::frame::phys_slice_mut::<u8>(
+                    addr_of_frame(new),
+                    FRAME_SIZE as usize,
+                    hhdm,
+                ) {
+                    bytes.fill(0);
+                }
+            }
+        } else {
+            for page in (grow_from..grow_to).step_by(FRAME_SIZE as usize) {
+                if let Ok(phys) = mapper.translate(VirtAddr::new(page))
+                    && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
+                {
+                    user::free_frame(phys.as_u64() / FRAME_SIZE);
+                }
+            }
+        }
+        if ok {
+            p.brk = want;
+        }
+        p.brk as i64
+    })
+    .unwrap_or(-1)
+}
+
+/// `uname(buf)`: the utsname a libc wants, 65 bytes per field.
+fn sys_uname(frame: &TrapFrame) -> i64 {
+    let mut fields: [u8; 6 * 65] = [0; 6 * 65];
+    let names: [&str; 6] = [
+        "Linux",
+        "nivis",
+        nivis_core::VERSION,
+        concat!("nivis ", env!("CARGO_PKG_VERSION")),
+        "x86_64",
+        "(none)",
+    ];
+    for (slot, name) in fields.chunks_mut(65).zip(names) {
+        let bytes = name.as_bytes();
+        let take = core::cmp::min(bytes.len(), 64);
+        slot[..take].copy_from_slice(&bytes[..take]);
+    }
+    let moved = user::copy_to_user(frame.rdi, &fields);
+    if moved != fields.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// `getcwd(buf, size)`: the registry's cwd, with the leading slash back.
+fn sys_getcwd(frame: &TrapFrame) -> i64 {
+    let (buf, size) = (frame.rdi, frame.rdx as usize);
+    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
+    let mut text = Vec::new();
+    text.push(b'/');
+    text.extend_from_slice(cwd.as_bytes());
+    if size < text.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    let moved = user::copy_to_user(buf, &text);
+    if moved != text.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    text.len() as i64
+}
+
+/// `chdir(path)`: resolve against the cwd, store the canonical form.
+fn sys_chdir(frame: &TrapFrame) -> i64 {
+    let Ok(path) = user_path(frame.rdi) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
+    let full = ramfs::join(&cwd, &path);
+    match ramfs::lookup("", &full) {
+        Ok(node) if ramfs::is_dir(node) == Some(true) => {
+            proc::with(sched::current_id(), |p| p.cwd = full);
+            0
+        }
+        Ok(_) => neg(AbiError::NotADirectory),
+        Err(_) => neg(AbiError::NoSuchEntry),
+    }
+}
+
+/// `getdents64(fd, buf, count)`: directory records, one scoop per call.
+fn sys_getdents64(frame: &TrapFrame) -> i64 {
+    let (fd, buf, count) = (frame.rdi, frame.rsi, frame.rdx);
+    let len = core::cmp::min(count as usize, DIRENT_BUF);
+    let Some(Fd::Ramfs { node, offset, .. }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    if ramfs::is_dir(node) != Some(true) {
+        return neg(AbiError::NotADirectory);
+    }
+    let mut stage = vec![0u8; len];
+    let Some((written, next)) = ramfs::readdir(node, offset, &mut stage) else {
+        return neg(AbiError::NotADirectory);
+    };
+    if written > 0 {
+        let moved = user::copy_to_user(buf, &stage[..written]);
+        if moved != written {
+            return neg(AbiError::InvalidArgument);
+        }
+        set_cursor(fd, next);
+    }
+    written as i64
+}
+
+/// `fcntl(fd, cmd, arg)`: duplicates for the shell's redirect dance,
+/// flag commands answer zero - there is no close-on-exec to track.
+fn sys_fcntl(frame: &TrapFrame) -> i64 {
+    let (fd, cmd, arg) = (frame.rdi, frame.rsi, frame.rdx as usize);
+    match cmd {
+        fcntl_cmd::F_DUPFD | fcntl_cmd::F_DUPFD_CLOEXEC => {
+            let Some(existing) = fd_of(fd) else {
+                return neg(AbiError::BadFileDescriptor);
+            };
+            let slot = proc::with(sched::current_id(), |p| {
+                (arg..proc::MAX_FDS)
+                    .find(|&slot| p.fds.get(slot).is_none_or(|entry| entry.is_none()))
+            })
+            .flatten();
+            let Some(slot) = slot else {
+                return neg(AbiError::NotPermitted); // EMFILE
+            };
+            insert_fd(slot, existing);
+            slot as i64
+        }
+        fcntl_cmd::F_GETFD | fcntl_cmd::F_SETFD | fcntl_cmd::F_GETFL | fcntl_cmd::F_SETFL => {
+            match fd_of(fd) {
+                Some(_) => 0,
+                None => neg(AbiError::BadFileDescriptor),
+            }
+        }
+        _ => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// `arch_prctl(code, addr)`: the thread pointer home. musl hangs its
+/// TLS off FS and asks for it exactly once per process; the value is
+/// recorded on the task so context switches restore it.
+fn sys_arch_prctl(frame: &TrapFrame) -> i64 {
+    let (code, addr) = (frame.rdi, frame.rsi);
+    match code {
+        arch::ARCH_SET_FS => {
+            sched::set_current_fs_base(addr);
+            0
+        }
+        arch::ARCH_SET_GS => {
+            nivis_core::frame::write_msr(GS_BASE_MSR, addr);
+            0
+        }
+        arch::ARCH_GET_FS | arch::ARCH_GET_GS => {
+            let value = if code == arch::ARCH_GET_FS {
+                nivis_core::frame::read_msr(FS_BASE_MSR)
+            } else {
+                nivis_core::frame::read_msr(GS_BASE_MSR)
+            };
+            let bytes = value.to_le_bytes();
+            if user::copy_to_user(addr, &bytes) != bytes.len() {
+                return neg(AbiError::InvalidArgument);
+            }
+            0
+        }
+        _ => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// MSR of the GS base, the other thread pointer register.
+const FS_BASE_MSR: u32 = 0xc000_0100;
+const GS_BASE_MSR: u32 = 0xc000_0101;
+
+/// `stat`/`lstat(path, buf)`: the 144-byte x86-64 inode report.
+///
+/// `stat` follows the link farm in `/bin` - the shell's PATH search
+/// probes candidates through it - while `lstat` reports the link node
+/// itself, S_IFLNK and all.
+fn sys_stat(frame: &TrapFrame) -> i64 {
+    let (path_ptr, buf, follow) = (frame.rdi, frame.rsi, frame.rax == number::STAT);
+    let Ok(path) = user_path(path_ptr) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
+    let full = ramfs::join(&cwd, &path);
+    let node = if follow {
+        ramfs::lookup_follow("", &full)
+    } else {
+        ramfs::lookup("", &full)
+    };
+    let node = match node {
+        Ok(node) => node,
+        Err(ramfs::RamFsError::NotFound) => return neg(AbiError::NoSuchEntry),
+        Err(_) => return neg(AbiError::InvalidArgument),
+    };
+    let mut st = [0u8; 144];
+    // st_ino, st_nlink, st_mode, st_size - the fields busybox reads.
+    st[8..16].copy_from_slice(&node.to_le_bytes());
+    st[16..24].copy_from_slice(&1u64.to_le_bytes());
+    let mode = match (ramfs::is_dir(node), ramfs::is_symlink(node)) {
+        (Some(true), _) => 0o040755u32, // S_IFDIR | rwxr-xr-x
+        (_, Some(true)) => 0o120777u32, // S_IFLNK | rwxrwxrwx
+        _ => 0o100755u32,               // S_IFREG | rwxr-xr-x
+    };
+    st[24..28].copy_from_slice(&mode.to_le_bytes());
+    st[48..56].copy_from_slice(&ramfs::size(node).unwrap_or(0).to_le_bytes());
+    st[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+    let moved = user::copy_to_user(buf, &st);
+    if moved != st.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// `execve(path, argv, envp)`: replace the image, keep the process.
+///
+/// The loader builds the new address space and its first frame; the
+/// scheduler swaps the tables in; the abandoned syscall frame stays
+/// behind on the kernel stack and the new image's frame is resumed
+/// straight away. File descriptors, cwd and the tty survive - the POSIX
+/// contract a shell's command dispatch rides on.
+fn sys_execve(frame: &TrapFrame) -> i64 {
+    let Ok(path) = user_path(frame.rdi) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let argv = match user_argv(frame.rsi) {
+        Ok(argv) => argv,
+        Err(err) => return neg(err),
+    };
+    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
+    let full = ramfs::join(&cwd, &path);
+    let node = match ramfs::lookup_follow("", &full) {
+        Ok(node) if ramfs::is_dir(node) != Some(true) => node,
+        Ok(_) => return neg(AbiError::NotADirectory),
+        Err(_) => return neg(AbiError::NoSuchEntry),
+    };
+    let Some(bytes) = ramfs::read_file(&full) else {
+        return neg(AbiError::NoSuchEntry);
+    };
+    let _ = node;
+    let image = match user::load_elf_exec("exec", &bytes, &argv) {
+        Ok(image) => image,
+        Err(_) => return neg(AbiError::ExecFormat),
+    };
+    // New memory layout, old identity: fds, cwd and the process id all
+    // survive; the break and the mmap region reset with the image.
+    proc::with(sched::current_id(), |p| {
+        p.brk = image.brk;
+        p.brk_floor = image.brk;
+        p.mmap_top = user::mmap_region_top();
+    });
+    let old = sched::exec_replace(image.space, image.saved_rsp);
+    user::release_space(old);
+
+    // The resume below never returns: everything this handler owns is
+    // dropped by hand, or the abandoned frame leaks it - a megabyte of
+    // image bytes per exec, in the worst case.
+    let saved_rsp = image.saved_rsp;
+    drop(bytes);
+    drop(argv);
+    drop(full);
+    drop(cwd);
+    drop(path);
+    unsafe { sched::resume_now(saved_rsp) }
+}
+
+/// Reads a NULL-terminated `argv` array out of user memory, strings
+/// copied. Empty or absent arrays are the empty argv.
+fn user_argv(ptr: u64) -> Result<Vec<String>, AbiError> {
+    if ptr == 0 {
+        return Ok(Vec::new());
+    }
+    let mut raw = [0u8; ARGV_CAP * 8];
+    let copied = user::copy_from_user(ptr, &mut raw);
+    let mut args: Vec<String> = Vec::new();
+    for slot in raw[..copied].as_chunks::<8>().0 {
+        let entry = u64::from_le_bytes(*slot);
+        if entry == 0 {
+            break;
+        }
+        let mut text = [0u8; 256];
+        let got = user::copy_from_user(entry, &mut text);
+        let len = text[..got].iter().position(|&b| b == 0).unwrap_or(got);
+        args.push(
+            core::str::from_utf8(&text[..len])
+                .map_err(|_| AbiError::InvalidArgument)?
+                .to_string(),
+        );
+        if args.len() == ARGV_CAP {
+            break;
+        }
+    }
+    Ok(args)
+}
+
+/// Argument ceiling for one execve; a shell command never goes near it.
+const ARGV_CAP: usize = 32;

@@ -24,21 +24,27 @@ mod klog;
 mod ktest;
 mod panic;
 mod pmem;
+mod proc;
+mod ramfs;
 mod sched;
+mod syscalls;
 mod user;
 mod vmem;
+
+use alloc::format;
 
 use banner::BootInfo;
 use limine::{
     BaseRevision, RequestsEndMarker, RequestsStartMarker,
     request::{
         BootloaderInfoRequest, ExecutableAddressRequest, ExecutableCmdlineRequest,
-        FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest, StackSizeRequest,
+        FirmwareTypeRequest, FramebufferRequest, HhdmRequest, MemmapRequest, ModulesRequest,
+        StackSizeRequest,
     },
 };
 use nivis_core::{
     VERSION,
-    frame::{ChannelMask, Screen, Serial, gdt, syscall},
+    frame::{ChannelMask, Screen, Serial, enable_sse, gdt, syscall},
 };
 
 // End of the kernel image in the virtual address space; the linker
@@ -74,6 +80,10 @@ static FRAMEBUFFER: FramebufferRequest = FramebufferRequest::new();
 #[used]
 #[unsafe(link_section = ".limine_requests")]
 static MEMMAP: MemmapRequest = MemmapRequest::new();
+
+#[used]
+#[unsafe(link_section = ".limine_requests")]
+static MODULES: ModulesRequest = ModulesRequest::new();
 
 #[used]
 #[unsafe(link_section = ".limine_requests")]
@@ -122,6 +132,10 @@ extern "C" fn _start() -> ! {
         kernel_range,
     );
 
+    // Real binaries reach for the vector units on their first memcpy:
+    // SSE goes on before any ring-3 code exists.
+    enable_sse();
+
     gdt::install();
 
     // Faults get a diagnosis before the memory layer goes live: if the
@@ -129,6 +143,26 @@ extern "C" fn _start() -> ! {
     fault::install();
     vmem::init(info.hhdm_offset);
     user::init(info.hhdm_offset);
+
+    // Permanent allocations happen now that the heap exists, before
+    // any test baseline to be skewed by them: the console transcript's
+    // buffer and the process registry's node.
+    klog::console_init();
+    proc::warm_up();
+
+    // The ramfs: empty directories first, then the boot files Limine
+    // loaded as modules - the ISO doubles as the system disk.
+    ramfs::init();
+    let modules = MODULES.response().map(|resp| resp.modules()).unwrap_or(&[]);
+    klog!("ramfs: {} boot file(s) from the bootloader", modules.len());
+    for module in modules {
+        ramfs::import(module.path(), module.data());
+    }
+    populate_link_farm();
+
+    populate_link_farm();
+
+    banner::print_serial(&info);
 
     banner::print_serial(&info);
     banner::draw_screen(&info);
@@ -144,8 +178,50 @@ extern "C" fn _start() -> ! {
         ktest::run(&info);
     }
 
-    klog!("boot complete, idle scheduler running");
+    spawn_shell();
+    klog!("boot complete, shell running");
     sched::run_idle()
+}
+
+/// The applet link farm: busybox finds its tools through PATH lookups,
+/// and every PATH directory gets a symlink per applet, all pointing at
+/// the one binary. `execve` follows the link, the applet dispatch sees
+/// `argv[0]` and runs.
+fn populate_link_farm() {
+    const APPLETS: [&str; 14] = [
+        "ls", "cat", "mkdir", "rm", "cp", "mv", "uname", "sleep", "head", "tail", "wc", "clear",
+        "id", "hostname",
+    ];
+    for dir in ["/bin", "/usr/bin", "/sbin", "/usr/sbin"] {
+        for applet in APPLETS {
+            ramfs::create_symlink(&format!("{dir}/{applet}"), "/bin/busybox");
+        }
+    }
+    ramfs::create_symlink("/bin/sh", "/bin/busybox");
+}
+
+/// Raises the ramfs shell as the first user process, or journals why
+/// the boot has no shell: without `/bin/busybox` there is no fallback,
+/// and the banner stays on screen for whoever watches.
+fn spawn_shell() {
+    let Some(bytes) = ramfs::read_file("/bin/busybox") else {
+        klog!("shell: /bin/busybox missing from the ramfs, idle boot");
+        return;
+    };
+    match user::load_elf_argv("sh", &bytes, &["sh"]) {
+        Ok(image) => {
+            let id = sched::reserve_task_id();
+            proc::create(id, image.brk);
+            let task = sched::UserTask {
+                name: "sh",
+                address_space: image.space,
+                saved_rsp: image.saved_rsp,
+                kernel_stack: image.kernel_stack,
+            };
+            let _ = sched::spawn_user_reserved(id, task, 0);
+        }
+        Err(err) => klog!("shell: /bin/busybox refused by the loader: {err:?}"),
+    }
 }
 
 /// Collects everything the kernel needs from the boot protocol.

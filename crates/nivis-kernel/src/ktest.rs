@@ -28,7 +28,7 @@ use nivis_core::frame::{Serial, VirtAddr, halt, phys_slice_mut, qemu_exit, virt_
 use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_frame};
 
 use crate::banner::BootInfo;
-use crate::{pmem, sched, user, vmem};
+use crate::{klog, pmem, proc, ramfs, sched, user, vmem};
 
 /// The first user program, built by the kernel crate's build step and
 /// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
@@ -37,7 +37,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 26] = [
+const CHECKS: [Check; 31] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -63,6 +63,11 @@ const CHECKS: [Check; 26] = [
     ("sched-sleep-wake", check_sched_sleep_wake),
     ("sched-stack-integrity", check_sched_stack_integrity),
     ("user-elf-run", check_user_elf_run),
+    ("ramfs-populate", check_ramfs_populate),
+    ("ramfs-read", check_ramfs_read),
+    ("busybox-echo", check_busybox_echo),
+    ("busybox-ls", check_busybox_ls),
+    ("busybox-file-io", check_busybox_file_io),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -631,16 +636,93 @@ fn check_user_elf_run(_info: &BootInfo) -> bool {
         klog!("[ktest] user elf refused by the loader");
         return false;
     };
-    let Ok(id) = sched::spawn_user(sched::UserTask {
-        name: "hello",
-        address_space: image.space,
-        saved_rsp: image.saved_rsp,
-        kernel_stack: image.kernel_stack,
-    }) else {
+    let id = sched::reserve_task_id();
+    proc::create(id, image.brk);
+    let Ok(id) = sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "hello",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    ) else {
         klog!("[ktest] user task refused by the scheduler");
         return false;
     };
     matches!(sched::join(id), Ok(0))
+}
+
+// ---- phase 4, part 2: ramfs and the first real programs ----
+
+/// The motd the ISO carries; the read check compares against it.
+const MOTD: &str = "nivis ramfs: phase 4 part 2\n";
+
+/// Raises `sh -c <script>` from the ramfs busybox and joins it.
+///
+/// The registry entry is created before the task joins the rotation -
+/// the tick could schedule the child at once, and its first syscall
+/// would look up a fd table that must already exist.
+fn run_busybox(script: &str) -> Result<i32, ()> {
+    let bytes = ramfs::read_file("/bin/busybox").ok_or(())?;
+    let argv = ["sh", "-c", script];
+    let image = user::load_elf_argv("sh", &bytes, &argv).map_err(|_| ())?;
+    let id = sched::reserve_task_id();
+    proc::create(id, image.brk);
+    sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "sh",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    )
+    .map_err(|_| ())?;
+    sched::join(id).map_err(|_| ())
+}
+
+/// The ramfs carries the boot files: busybox is big enough to be the
+/// real binary, the motd is the small file the read check uses.
+fn check_ramfs_populate(_info: &BootInfo) -> bool {
+    let busybox = ramfs::read_file("/bin/busybox").unwrap_or_default();
+    let motd = ramfs::read_file("/etc/motd").unwrap_or_default();
+    busybox.len() > 1_000_000 && motd == MOTD.as_bytes()
+}
+
+/// The direct file path the syscalls wrap: lookup, size, read.
+fn check_ramfs_read(_info: &BootInfo) -> bool {
+    let Ok(node) = ramfs::lookup("", "/etc/motd") else {
+        return false;
+    };
+    let mut buf = [0u8; 64];
+    let got = ramfs::read_at(node, 0, &mut buf);
+    &buf[..got] == MOTD.as_bytes()
+}
+
+/// `echo` end to end: musl startup, the `sh -c` parse, NOFORK echo, the
+/// write/writev path and a clean exit - the marker proves the bytes.
+fn check_busybox_echo(_info: &BootInfo) -> bool {
+    matches!(run_busybox("echo nivis-echo-marker"), Ok(0))
+        && klog::console_contains("nivis-echo-marker")
+}
+
+/// `ls` reads the directory through getdents64 - and busybox runs it as
+/// a NOEXEC applet, so this check rides the fork/wait4 pair as well.
+fn check_busybox_ls(_info: &BootInfo) -> bool {
+    matches!(run_busybox("ls /bin"), Ok(0)) && klog::console_contains("busybox")
+}
+
+/// A shell pipeline over the file syscalls: `echo > file` opens with
+/// O_CREAT|O_TRUNC and dup2's the fd, `cat` opens for reading and pulls
+/// `read` to EOF. The probe file goes away afterwards so the heap
+/// baseline check still sees the boot state.
+fn check_busybox_file_io(_info: &BootInfo) -> bool {
+    let script = "echo nivis-fileio-marker > /tmp/probe.txt; cat /tmp/probe.txt";
+    let ok = matches!(run_busybox(script), Ok(0)) && klog::console_contains("nivis-fileio-marker");
+    ramfs::delete("/tmp/probe.txt").is_ok() && ok
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {
