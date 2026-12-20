@@ -74,12 +74,12 @@ The full synthesis, the frame boundary rules and open questions live in [docs/AR
 
 ## Status
 
-Roadmap phase 1 is closed: the kernel boots and prints its banner. The first half of phase 2 is closed too: physical memory is under kernel control.
+Roadmap phase 1 is closed, and phase 2 is closed too: physical and virtual memory are under kernel control.
 
 - Done: boot through Limine (long mode, higher half, framebuffer and memory map come from the protocol, no hand-written tables), a 16550 serial console, pixel drawing of the snowflake and text with a built-in 8x8 font, a ktest harness with a deterministic QEMU exit, a panic handler. CI runs fmt, clippy, unit tests and a boot run of the kernel in QEMU.
-- Done in phase 2: the physical allocator - the firmware memory map is split into aligned regions, a bump stage serves the frames for the bitmap, the bitmap allocator hands frames out and takes them back, and the kernel image plus framebuffer are out of circulation for good. 12 ktest checks in QEMU plus host unit tests of the allocators.
-- Not done: page tables, the kernel heap, no system calls yet, no ELF execution, no scheduler. Those are phases 2-4.
-- Next milestone: x86-64 page tables and a kernel heap through GlobalAlloc.
+- Done in phase 2: the physical allocator - the firmware memory map is split into aligned regions, a bump stage serves the frames for the bitmap, the bitmap allocator hands frames out and takes them back, and the kernel image plus framebuffer are out of circulation for good. x86-64 page tables under kernel control: the kernel's own PML4 clones the upper half of the Limine tables, CR3 switches to them, and the heap is mapped into a free address-space slot. A kernel heap through GlobalAlloc: Box, Vec and String work in no_std, free blocks merge on release, and byte accounting proves there are no leaks. Every exception is caught through an IDT and explained: a page fault gets its address, its error code and the table level the walk stopped at.
+- Not done: a slab allocator on top of the heap, no system calls yet, no ELF execution, no scheduler. Those are phases 3-4.
+- Next milestone: kernel threads and a preemptive scheduler (phase 3).
 
 ![nivis banner in QEMU](assets/banner-qemu.png)
 
@@ -102,7 +102,7 @@ Host checks (unit tests of frame structures) run without an emulator. The kernel
 
 ```bash
 make run    # kernel, ISO with Limine, QEMU: banner on screen and serial console
-make ktest  # same boot with the ktest run: 12 checks, exit code 33 or 35
+make ktest  # same boot with the ktest run: 19 checks, exit code 33 or 35
 ```
 
 To leave QEMU: Ctrl-A, then X.
@@ -112,9 +112,9 @@ To leave QEMU: Ctrl-A, then X.
 ```
 nivis/
 ├── crates/
-│   ├── nivis-core/    # the frame: serial, framebuffer, addresses, sync; the mm ray: bump and bitmap allocators; ray policy
+│   ├── nivis-core/    # the frame: serial, framebuffer, addresses, sync, IDT; the mm ray: allocators, page tables, heap; ray policy
 │   ├── nivis-abi/     # syscall numbers and errno from the Linux ABI
-│   └── nivis-kernel/  # kernel binary: Limine requests, banner, physical allocator, ktest
+│   └── nivis-kernel/  # kernel binary: Limine requests, banner, physical allocator, virtual memory and heap, fault handling, ktest
 ├── boot/              # Limine menu configs: normal and ktest
 ├── scripts/           # get-limine.sh and mkiso.sh, build the bootable ISO
 ├── docs/
