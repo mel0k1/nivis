@@ -35,19 +35,28 @@ const INTERRUPT_STACK_WORDS: usize = 2048;
 static mut INTERRUPT_STACK: [u64; INTERRUPT_STACK_WORDS] = [0; INTERRUPT_STACK_WORDS];
 
 /// The TSS proper. Only RSP0 carries meaning today; the rest follows the
-/// SDM layout (vol. 3, figure 10-10) so the descriptor stays honest.
-#[repr(C, align(8))]
+/// SDM layout (vol. 3, figure 10-10) exactly: RSP0 at +4, the IST block
+/// at +0x28, the IOPB offset at +0x66. `packed(4)` is what pins those
+/// offsets - a padded Rust struct would silently move RSP0 to +8 while
+/// the CPU keeps reading +4, and every ring-3 delivery would land on a
+/// zero stack.
+#[repr(C, packed(4))]
 struct TaskStateSegment {
     reserved0: u32,
     rsp0: u64,
     rsp1: u64,
     rsp2: u64,
-    reserved1: u64,
-    reserved2: u64,
+    // Twelve reserved bytes separate RSP2 from the IST block: the
+    // hardware reads the fields at fixed SDM offsets, and every byte
+    // of padding here is a hardware bug waiting for the next delivery.
+    reserved1: u32,
+    reserved2: u32,
+    reserved3: u32,
     ist: [u64; 7],
-    reserved3: u64,
-    reserved4: u64,
+    reserved4: u32,
     reserved5: u16,
+    // The CPU reads this offset at TSS+0x66; the bitmap itself sits
+    // past the structure, which keeps every port inside the bitmap.
     iopb_offset: u16,
 }
 
@@ -58,11 +67,11 @@ static mut TSS: TaskStateSegment = TaskStateSegment {
     rsp2: 0,
     reserved1: 0,
     reserved2: 0,
-    ist: [0; 7],
     reserved3: 0,
+    ist: [0; 7],
     reserved4: 0,
     reserved5: 0,
-    // One byte past the structure: an empty I/O permission bitmap.
+    // One word past the structure: an empty I/O permission bitmap.
     iopb_offset: 104,
 };
 
@@ -90,7 +99,7 @@ fn segment(access: u8, flags: u8) -> u64 {
         | (access as u64) << 40 // P, DPL, S, type - bits 40..47
         | 0xf_u64 << 48 // limit high, bits 48..51
         | ((flags & 0xf) as u64) << 52 // G, D/B, L, AVL - bits 52..55
-        // base is zero in every field
+                                       // base is zero in every field
 }
 
 /// Encodes the two words of the TSS descriptor for a structure at `base`.
@@ -113,11 +122,9 @@ fn tss_words(base: u64) -> (u64, u64) {
 pub fn install() {
     unsafe {
         // RSP0: the top of the interrupt stack, where ring-3 frames land.
-        let stack_top =
-            (&raw const INTERRUPT_STACK) as u64 + (INTERRUPT_STACK_WORDS as u64) * 8;
+        let stack_top = (&raw const INTERRUPT_STACK) as u64 + (INTERRUPT_STACK_WORDS as u64) * 8;
         let tss = &raw mut TSS;
         (*tss).rsp0 = stack_top;
-
 
         // Flat segments, then the TSS. Slot 5 stays empty so the TSS
         // descriptor lands on its 16-byte boundary (offset 0x30).
@@ -129,17 +136,6 @@ pub fn install() {
         GDT[6] = low;
         GDT[7] = high;
         GDT_POINTER.base = &raw const GDT as u64;
-
-        // TEMP debug: the landing stack address must match what the TSS
-        // hands the CPU on every ring-3 interrupt.
-        let tss_base = &raw const TSS as u64;
-        {
-            use core::fmt::Write;
-            let _ = write!(
-                super::serial::Serial::com1(),
-                "[nivis] gdt: rsp0 {stack_top:#x} tss {tss_base:#x}\n"
-            );
-        }
 
         nivis_gdt_reload(&raw const GDT_POINTER, TSS_SELECTOR);
     }
@@ -210,11 +206,14 @@ mod tests {
         assert_eq!((low >> 40) & 0xff, 0x89); // present, available TSS
         assert_eq!((low >> 56) & 0xff, (base >> 24) & 0xff); // base 31:24
         assert_eq!(high, base >> 32); // base 63:32
-        // The base must reassemble exactly, or ltr lands the TSS on
-        // garbage and every ring-3 interrupt pushes onto an unmapped
-        // stack - the one bug that hides behind a triple fault.
+                                      // The base must reassemble exactly, or ltr lands the TSS on
+                                      // garbage and every ring-3 interrupt pushes onto an unmapped
+                                      // stack - the one bug that hides behind a triple fault.
         assert_eq!(
-            ((low >> 16) & 0xffff) | ((low >> 32) & 0xff) << 16 | ((low >> 56) & 0xff) << 24 | (high << 32),
+            ((low >> 16) & 0xffff)
+                | ((low >> 32) & 0xff) << 16
+                | ((low >> 56) & 0xff) << 24
+                | (high << 32),
             base
         );
     }
