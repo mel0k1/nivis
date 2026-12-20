@@ -280,3 +280,15 @@ pub fn baseline_free() -> Option<u64> {
     let value = BASELINE_FREE.load(Ordering::Relaxed);
     (value != u64::MAX).then_some(value)
 }
+
+/// Re-captures the free-frame baseline.
+///
+/// Permanent claims made after `init` - the heap's frames, its page
+/// tables, the scratch page - are part of boot setup, not leaks. The
+/// vmem boot calls this once its own reservations are in, so the
+/// pmm-no-leak check compares against the settled state.
+pub fn refresh_baseline() {
+    if let Some(free) = with_pmm(|bitmap, _, _| bitmap.free_count()) {
+        BASELINE_FREE.store(free, Ordering::Relaxed);
+    }
+}

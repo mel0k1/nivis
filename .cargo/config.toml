@@ -1,9 +1,12 @@
 # Kernel link settings for the freestanding x86-64 target.
 # --no-pie keeps the ELF type ET_EXEC: the kernel is linked at a fixed
 # higher-half base and Limine rejects ET_DYN without PT_DYNAMIC.
+# no-redzone: the exception stubs push their frames below rsp, so the
+# red zone must not exist under kernel code.
 [target.x86_64-unknown-none]
 rustflags = [
     "-C", "force-frame-pointers",
+    "-C", "no-redzone=y",
     "-C", "link-arg=-Tcrates/nivis-kernel/linker.ld",
     "-C", "link-arg=--no-pie",
     "-C", "codegen-units=1",

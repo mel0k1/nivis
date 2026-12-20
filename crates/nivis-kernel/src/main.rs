@@ -1,11 +1,15 @@
 //! Nivis kernel entry point.
 //!
-//! Roadmap phase 1: boot through Limine, bring up the frame console and
-//! print the banner. The boot protocol hands us long mode, a stack, the
-//! higher-half mapping and boot information; everything below is Rust.
+//! Roadmap phase 2: boot through Limine, bring up the frame console,
+//! take physical memory, then virtual memory - own page tables and a
+//! kernel heap - and print the banner. The boot protocol hands us long
+//! mode, a stack, the higher-half mapping and boot information;
+//! everything below is Rust.
 
 #![no_std]
 #![no_main]
+
+extern crate alloc;
 
 macro_rules! klog {
     ($($arg:tt)*) => {
@@ -14,10 +18,12 @@ macro_rules! klog {
 }
 
 mod banner;
+mod fault;
 mod klog;
 mod ktest;
 mod panic;
 mod pmem;
+mod vmem;
 
 use banner::BootInfo;
 use limine::{
@@ -112,6 +118,11 @@ extern "C" fn _start() -> ! {
         info.hhdm_offset,
         kernel_range,
     );
+
+    // Faults get a diagnosis before the memory layer goes live: if the
+    // tables or the heap break boot, the journal explains why.
+    fault::install();
+    vmem::init(info.hhdm_offset);
 
     banner::print_serial(&info);
     banner::draw_screen(&info);
