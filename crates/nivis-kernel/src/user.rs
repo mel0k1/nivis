@@ -200,8 +200,12 @@ fn map_segments(bytes: &[u8], space: u64, hhdm: u64) -> Result<u64, UserError> {
         if vaddr == 0
             || memsz == 0
             || (vaddr & 0xfff) != ((p_offset as u64) & 0xfff)
-            || vaddr.checked_add(memsz as u64).is_none_or(|end| end > USER_LIMIT)
-            || p_offset.checked_add(filesz).is_none_or(|end| end > bytes.len())
+            || vaddr
+                .checked_add(memsz as u64)
+                .is_none_or(|end| end > USER_LIMIT)
+            || p_offset
+                .checked_add(filesz)
+                .is_none_or(|end| end > bytes.len())
             || filesz > memsz
         {
             return Err(UserError::InvalidImage);
@@ -261,8 +265,18 @@ fn map_segments(bytes: &[u8], space: u64, hhdm: u64) -> Result<u64, UserError> {
         let vaddr = le_u64(bytes, ph + 16);
         let filesz = le_u64(bytes, ph + 32) as usize;
         let memsz = le_u64(bytes, ph + 40) as usize;
-        zero_user_bytes(&mut mapper, hhdm, vaddr + filesz as u64, (memsz - filesz) as u64)?;
-        write_user_bytes(&mut mapper, hhdm, vaddr, &bytes[p_offset..p_offset + filesz])?;
+        zero_user_bytes(
+            &mut mapper,
+            hhdm,
+            vaddr + filesz as u64,
+            (memsz - filesz) as u64,
+        )?;
+        write_user_bytes(
+            &mut mapper,
+            hhdm,
+            vaddr,
+            &bytes[p_offset..p_offset + filesz],
+        )?;
     }
     drop(mapper);
     Ok(entry)
@@ -299,11 +313,11 @@ fn new_address_space(hhdm: u64) -> Result<u64, UserError> {
     let space = alloc_frame()?;
     let kernel = vmem::kernel_pml4().ok_or(UserError::InvalidImage)?;
     {
-        let root =
-            phys_slice_mut::<u64>(addr_of_frame(space), 512, hhdm).map_err(|_| UserError::InvalidImage)?;
+        let root = phys_slice_mut::<u64>(addr_of_frame(space), 512, hhdm)
+            .map_err(|_| UserError::InvalidImage)?;
         root.fill(0);
-        let kernel_root =
-            phys_slice::<u64>(addr_of_frame(kernel), 512, hhdm).map_err(|_| UserError::InvalidImage)?;
+        let kernel_root = phys_slice::<u64>(addr_of_frame(kernel), 512, hhdm)
+            .map_err(|_| UserError::InvalidImage)?;
         // Upper half only: kernel, HHDM and framebuffer mappings come
         // along; the lower half is the process's own blank slate.
         root[256..512].copy_from_slice(&kernel_root[256..512]);
@@ -336,7 +350,11 @@ fn free_table_below(frame: u64, level: u8, hhdm: u64) {
     };
     // The PML4's upper half points at the kernel's own tables: shared,
     // alive, never ours to free.
-    let entries = if level == 0 { &table[0..256] } else { &table[..] };
+    let entries = if level == 0 {
+        &table[0..256]
+    } else {
+        &table[..]
+    };
     for &entry in entries {
         if entry & 1 == 0 {
             continue; // not present
@@ -380,12 +398,8 @@ fn write_user_bytes(
         let phys = mapper
             .translate(VirtAddr::new(page))
             .map_err(|_| UserError::InvalidImage)?;
-        let dst = phys_slice_mut::<u8>(
-            PhysAddr::new(phys.as_u64() + offset as u64),
-            chunk,
-            hhdm,
-        )
-        .map_err(|_| UserError::InvalidImage)?;
+        let dst = phys_slice_mut::<u8>(PhysAddr::new(phys.as_u64() + offset as u64), chunk, hhdm)
+            .map_err(|_| UserError::InvalidImage)?;
         dst.copy_from_slice(&bytes[done..done + chunk]);
         done += chunk;
     }
@@ -408,12 +422,8 @@ fn zero_user_bytes(
         let phys = mapper
             .translate(VirtAddr::new(page))
             .map_err(|_| UserError::InvalidImage)?;
-        let dst = phys_slice_mut::<u8>(
-            PhysAddr::new(phys.as_u64() + offset as u64),
-            chunk,
-            hhdm,
-        )
-        .map_err(|_| UserError::InvalidImage)?;
+        let dst = phys_slice_mut::<u8>(PhysAddr::new(phys.as_u64() + offset as u64), chunk, hhdm)
+            .map_err(|_| UserError::InvalidImage)?;
         dst.fill(0);
         done += chunk as u64;
     }
@@ -491,11 +501,8 @@ fn copy_from_user(user_buf: u64, dst: &mut [u8]) -> usize {
             break; // unmapped user page: stop, report what landed
         };
         let chunk = core::cmp::min(FRAME_SIZE as usize - offset, dst.len() - done);
-        let Ok(src) = phys_slice::<u8>(
-            PhysAddr::new(phys.as_u64() + offset as u64),
-            chunk,
-            hhdm,
-        ) else {
+        let Ok(src) = phys_slice::<u8>(PhysAddr::new(phys.as_u64() + offset as u64), chunk, hhdm)
+        else {
             break;
         };
         dst[done..done + chunk].copy_from_slice(src);

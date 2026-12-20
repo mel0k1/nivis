@@ -505,7 +505,8 @@ pub struct UserTask {
 
 /// Raises a task that runs in ring 3 under its own address space.
 pub fn spawn_user(user: UserTask) -> Result<u64, SchedError> {
-    let kernel_rsp = user.kernel_stack.as_ptr() as usize + KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
+    let kernel_rsp =
+        user.kernel_stack.as_ptr() as usize + KERNEL_STACK_WORDS * core::mem::size_of::<u64>();
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     {
         let mut s = SCHED.lock_irq();
@@ -532,8 +533,9 @@ pub fn spawn_user(user: UserTask) -> Result<u64, SchedError> {
 pub fn exit_from_syscall(frame_addr: usize, code: i32) -> ! {
     let next = {
         let mut s = SCHED.lock_irq();
-        let next =
-            s.pick_next().expect("sched: the last thread exited with nothing left to run");
+        let next = s
+            .pick_next()
+            .expect("sched: the last thread exited with nothing left to run");
         let current_index = s.current;
         let current = &mut s.tasks[current_index];
         current.state = State::Done;

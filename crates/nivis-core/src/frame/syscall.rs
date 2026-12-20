@@ -67,8 +67,14 @@ pub fn install() {
         fn nivis_syscall_entry();
     }
     write_msr(MSR_EFER, read_msr(MSR_EFER) | SCE);
-    write_msr(MSR_STAR, (SYSCALL_USER_BASE << 48) | ((KERNEL_CODE as u64) << 32));
-    write_msr(MSR_LSTAR, nivis_syscall_entry as unsafe extern "C" fn() as usize as u64);
+    write_msr(
+        MSR_STAR,
+        (SYSCALL_USER_BASE << 48) | ((KERNEL_CODE as u64) << 32),
+    );
+    write_msr(
+        MSR_LSTAR,
+        nivis_syscall_entry as unsafe extern "C" fn() as usize as u64,
+    );
     write_msr(MSR_FMASK, FMASK);
 }
 
