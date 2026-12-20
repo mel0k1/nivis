@@ -28,6 +28,7 @@ use nivis_core::frame::{Serial, VirtAddr, halt, phys_slice_mut, qemu_exit, virt_
 use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_frame};
 
 use crate::banner::BootInfo;
+use crate::vfs::{self, FileType};
 use crate::{klog, pmem, proc, ramfs, sched, user, vmem};
 
 /// The first user program, built by the kernel crate's build step and
@@ -37,7 +38,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 31] = [
+const CHECKS: [Check; 35] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -65,6 +66,10 @@ const CHECKS: [Check; 31] = [
     ("user-elf-run", check_user_elf_run),
     ("ramfs-populate", check_ramfs_populate),
     ("ramfs-read", check_ramfs_read),
+    ("vfs-resolve", check_vfs_resolve),
+    ("vfs-readdir-trait", check_vfs_readdir),
+    ("vfs-mount-shadow", check_vfs_mount_shadow),
+    ("vfs-cross-mount-busybox", check_vfs_cross_mount),
     ("busybox-echo", check_busybox_echo),
     ("busybox-ls", check_busybox_ls),
     ("busybox-file-io", check_busybox_file_io),
@@ -665,7 +670,7 @@ const MOTD: &str = "nivis ramfs: phase 4 part 2\n";
 /// the tick could schedule the child at once, and its first syscall
 /// would look up a fd table that must already exist.
 fn run_busybox(script: &str) -> Result<i32, ()> {
-    let bytes = ramfs::read_file("/bin/busybox").ok_or(())?;
+    let bytes = vfs::read_file("/bin/busybox").ok_or(())?;
     let argv = ["sh", "-c", script];
     let image = user::load_elf_argv("sh", &bytes, &argv).map_err(|_| ())?;
     let id = sched::reserve_task_id();
@@ -685,21 +690,129 @@ fn run_busybox(script: &str) -> Result<i32, ()> {
 }
 
 /// The ramfs carries the boot files: busybox is big enough to be the
-/// real binary, the motd is the small file the read check uses.
+/// real binary, the motd is the small file the read check uses. Both
+/// come off the VFS dispatch now - the mount table sends every path
+/// to the ramfs mounted at the root.
 fn check_ramfs_populate(_info: &BootInfo) -> bool {
-    let busybox = ramfs::read_file("/bin/busybox").unwrap_or_default();
-    let motd = ramfs::read_file("/etc/motd").unwrap_or_default();
+    let busybox = vfs::read_file("/bin/busybox").unwrap_or_default();
+    let motd = vfs::read_file("/etc/motd").unwrap_or_default();
     busybox.len() > 1_000_000 && motd == MOTD.as_bytes()
 }
 
-/// The direct file path the syscalls wrap: lookup, size, read.
+/// The direct VFS path the syscalls wrap: dispatch, kind, read.
 fn check_ramfs_read(_info: &BootInfo) -> bool {
-    let Ok(node) = ramfs::lookup("", "/etc/motd") else {
+    let Ok(node) = vfs::resolve("/etc/motd") else {
         return false;
     };
     let mut buf = [0u8; 64];
-    let got = ramfs::read_at(node, 0, &mut buf);
+    let Ok(got) = node.read_at(0, &mut buf) else {
+        return false;
+    };
     &buf[..got] == MOTD.as_bytes()
+}
+
+// ---- phase 5, part 1: the VFS ray and the mount table ----
+
+/// Names packed into a `linux_dirent64` record buffer, in order: the
+/// readdir check reads them back through the record chain.
+fn dirent_names(buf: &[u8]) -> Vec<&str> {
+    let mut names = Vec::new();
+    let mut at = 0;
+    while at + 19 <= buf.len() {
+        let header = &buf[at..at + 19];
+        let reclen = u16::from_le_bytes(header[16..18].try_into().expect("record header")) as usize;
+        if reclen < 20 || at + reclen > buf.len() {
+            break;
+        }
+        let body = &buf[at + 19..at + reclen];
+        let end = body.iter().position(|&b| b == 0).unwrap_or(body.len());
+        names.push(core::str::from_utf8(&body[..end]).unwrap_or(""));
+        at += reclen;
+    }
+    names
+}
+
+/// VFS dispatch over the root mount: kinds, sizes, inode identity and
+/// the symlink hop all come back through the trait handles, with no
+/// ramfs ids or globals in sight. `/bin/sh` resolves to the very node
+/// its target names.
+fn check_vfs_resolve(_info: &BootInfo) -> bool {
+    let Ok(busybox) = vfs::resolve_follow("/bin/busybox") else {
+        return false;
+    };
+    let Ok(etc) = vfs::resolve("/etc") else {
+        return false;
+    };
+    let Ok(shell) = vfs::resolve_follow("/bin/sh") else {
+        return false;
+    };
+    busybox.kind() == FileType::File
+        && busybox.size() > 1_000_000
+        && etc.kind() == FileType::Dir
+        && shell.kind() == FileType::File
+        && shell.ino() == busybox.ino()
+}
+
+/// Directory walking over the trait: one readdir scoop on `/bin`
+/// carries the busybox record and the `sh` link record, layout intact.
+fn check_vfs_readdir(_info: &BootInfo) -> bool {
+    let Ok(dir) = vfs::resolve("/bin") else {
+        return false;
+    };
+    if dir.kind() != FileType::Dir {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let Ok((written, _cursor)) = dir.readdir(0, &mut buf) else {
+        return false;
+    };
+    let names = dirent_names(&buf[..written]);
+    names.contains(&"busybox") && names.contains(&"sh")
+}
+
+/// The mount table: a second ramfs mounts at `/mnt`, a marker written
+/// into the mount shows through VFS paths while the root's own `/mnt`
+/// stays blind to it, and the unmount hands the covered tree back.
+fn check_vfs_mount_shadow(_info: &BootInfo) -> bool {
+    if vfs::mount("/mnt", ramfs::RamFs::new()).is_err() {
+        return false;
+    }
+    let marker = b"vfs-mount-shadow";
+    let mut ok = match vfs::resolve_or_create("/mnt/marker.txt") {
+        Ok(node) => {
+            node.write_at(0, marker).is_ok_and(|n| n == marker.len())
+                && vfs::read_file("/mnt/marker.txt") == Some(marker.to_vec())
+                // The mount shadows the root: the marker is invisible
+                // from the root fs's own /mnt directory.
+                && vfs::mounted("").is_some_and(|root| root.lookup("mnt/marker.txt").is_err())
+                && vfs::unlink("/mnt/marker.txt").is_ok()
+        }
+        Err(_) => false,
+    };
+    if vfs::unmount("/mnt").is_err() {
+        return false;
+    }
+    // After the unmount the root's own, marker-less /mnt shows again.
+    ok &= vfs::resolve("/mnt/marker.txt").is_err();
+    ok
+}
+
+/// busybox rides the mount: `echo > /mnt/probe.txt` creates the file
+/// through the mounted backend (O_CREAT open, write), `cat` reads it
+/// back across the mount boundary, `ls` walks its directory through
+/// getdents64. Cleanup hands the heap back for the no-leak check.
+fn check_vfs_cross_mount(_info: &BootInfo) -> bool {
+    if vfs::mount("/mnt", ramfs::RamFs::new()).is_err() {
+        return false;
+    }
+    let script = "echo nivis-vfs-marker > /mnt/probe.txt; cat /mnt/probe.txt";
+    let io = matches!(run_busybox(script), Ok(0)) && klog::console_contains("nivis-vfs-marker");
+    let listing = matches!(run_busybox("ls /mnt"), Ok(0)) && klog::console_contains("probe.txt");
+    // Unmount unconditionally - a leftover mount would skew the heap
+    // baseline the closing no-leak check compares against.
+    let cleaned = vfs::unlink("/mnt/probe.txt").is_ok();
+    let unmounted = vfs::unmount("/mnt").is_ok();
+    io && listing && cleaned && unmounted
 }
 
 /// `echo` end to end: musl startup, the `sh -c` parse, NOFORK echo, the
@@ -722,7 +835,7 @@ fn check_busybox_ls(_info: &BootInfo) -> bool {
 fn check_busybox_file_io(_info: &BootInfo) -> bool {
     let script = "echo nivis-fileio-marker > /tmp/probe.txt; cat /tmp/probe.txt";
     let ok = matches!(run_busybox(script), Ok(0)) && klog::console_contains("nivis-fileio-marker");
-    ramfs::delete("/tmp/probe.txt").is_ok() && ok
+    vfs::unlink("/tmp/probe.txt").is_ok() && ok
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

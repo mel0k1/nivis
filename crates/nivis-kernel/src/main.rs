@@ -29,9 +29,11 @@ mod ramfs;
 mod sched;
 mod syscalls;
 mod user;
+mod vfs;
 mod vmem;
 
 use alloc::format;
+use alloc::sync::Arc;
 
 use banner::BootInfo;
 use limine::{
@@ -150,19 +152,21 @@ extern "C" fn _start() -> ! {
     klog::console_init();
     proc::warm_up();
 
-    // The ramfs: empty directories first, then the boot files Limine
-    // loaded as modules - the ISO doubles as the system disk.
-    ramfs::init();
+    // The VFS: a fresh ramfs mounts at the root, then the boot files
+    // Limine loaded as modules import under their ISO paths - the ISO
+    // doubles as the system disk. The mount table warm-up grows its
+    // `BTreeMap` node before any test baseline, the way the process
+    // registry does: mount cycles later hand every byte back.
+    let root = ramfs::RamFs::new();
+    vfs::init(root.clone());
+    vfs::warm_up(|| ramfs::RamFs::new());
+    root.make_boot_dirs();
     let modules = MODULES.response().map(|resp| resp.modules()).unwrap_or(&[]);
     klog!("ramfs: {} boot file(s) from the bootloader", modules.len());
     for module in modules {
-        ramfs::import(module.path(), module.data());
+        root.import(module.path(), module.data());
     }
-    populate_link_farm();
-
-    populate_link_farm();
-
-    banner::print_serial(&info);
+    populate_link_farm(&root);
 
     banner::print_serial(&info);
     banner::draw_screen(&info);
@@ -187,24 +191,24 @@ extern "C" fn _start() -> ! {
 /// and every PATH directory gets a symlink per applet, all pointing at
 /// the one binary. `execve` follows the link, the applet dispatch sees
 /// `argv[0]` and runs.
-fn populate_link_farm() {
+fn populate_link_farm(root: &Arc<ramfs::RamFs>) {
     const APPLETS: [&str; 14] = [
         "ls", "cat", "mkdir", "rm", "cp", "mv", "uname", "sleep", "head", "tail", "wc", "clear",
         "id", "hostname",
     ];
     for dir in ["/bin", "/usr/bin", "/sbin", "/usr/sbin"] {
         for applet in APPLETS {
-            ramfs::create_symlink(&format!("{dir}/{applet}"), "/bin/busybox");
+            root.create_symlink(&format!("{dir}/{applet}"), "/bin/busybox");
         }
     }
-    ramfs::create_symlink("/bin/sh", "/bin/busybox");
+    root.create_symlink("/bin/sh", "/bin/busybox");
 }
 
 /// Raises the ramfs shell as the first user process, or journals why
 /// the boot has no shell: without `/bin/busybox` there is no fallback,
 /// and the banner stays on screen for whoever watches.
 fn spawn_shell() {
-    let Some(bytes) = ramfs::read_file("/bin/busybox") else {
+    let Some(bytes) = vfs::read_file("/bin/busybox") else {
         klog!("shell: /bin/busybox missing from the ramfs, idle boot");
         return;
     };

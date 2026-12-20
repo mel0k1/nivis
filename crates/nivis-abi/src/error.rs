@@ -27,6 +27,8 @@ pub enum AbiError {
     IsADirectory = 21,
     /// Invalid argument (EINVAL).
     InvalidArgument = 22,
+    /// Directory not empty (ENOTEMPTY).
+    NotEmpty = 39,
     /// Inappropriate ioctl for device (ENOTTY).
     NotATty = 25,
     /// Illegal seek (ESPIPE).
@@ -59,6 +61,7 @@ mod tests {
         assert_eq!(AbiError::NotADirectory.errno(), 20);
         assert_eq!(AbiError::InvalidArgument.errno(), 22);
         assert_eq!(AbiError::NotATty.errno(), 25);
+        assert_eq!(AbiError::NotEmpty.errno(), 39);
         assert_eq!(AbiError::NotImplemented.errno(), 38);
     }
 }

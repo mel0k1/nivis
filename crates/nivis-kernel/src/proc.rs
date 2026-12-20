@@ -12,19 +12,23 @@
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use nivis_core::frame::sync::SpinLock;
 
-/// Where a descriptor points: the console, or a ramfs node.
-#[derive(Clone, Copy)]
+use crate::vfs::VfsNode;
+
+/// Where a descriptor points: the console, or a VFS node handle.
+#[derive(Clone)]
 pub enum Fd {
     /// The serial console, split read-only (fd 0) and write-only (1, 2).
     Console { readable: bool, writable: bool },
-    /// A file or directory in the ramfs, with its cursor.
-    Ramfs {
-        node: u64,
+    /// An opened file or directory behind the VFS ray, with its cursor.
+    /// The handle keeps its backend alive even if the mount moves.
+    File {
+        node: Arc<dyn VfsNode>,
         offset: u64,
         writable: bool,
         append: bool,

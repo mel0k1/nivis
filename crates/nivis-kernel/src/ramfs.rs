@@ -1,24 +1,35 @@
 //! The ramfs ray: a filesystem that lives entirely in the kernel heap.
 //!
-//! Roadmap phase 4, part 2 - the first VFS sprout. Every file is a
-//! `Vec<u8>`, every directory a list of children; nothing touches a
-//! block device. Limine's module loader hands the boot files over, so
-//! the ISO doubles as the system disk: `mkiso.sh` drops `/bin/busybox`
-//! and `/etc/motd` into the image, and the module request imports them
-//! here by their ISO paths.
+//! Roadmap phase 4, part 2 built the tree; phase 5, part 1 files it
+//! under the VFS ray. `RamFs` is now the first backend behind the
+//! [`crate::vfs`] traits: it implements `FileSystem`, its nodes expose
+//! `VfsNode`, and nothing outside this module touches node ids or the
+//! tree directly. The syscall layer resolves every path through the
+//! mount table, so ext2 in part 2 slots in without the ABI surface
+//! learning a thing.
 //!
-//! All safe Rust on top of the kernel heap - the VFS ray is
-//! "crystalized" (in-frame) by the flake policy, so this module may
-//! allocate and take locks like any task-context kernel code, but the
-//! syscall layer stays the only place where user pointers are trusted.
+//! Every file is a `Vec<u8>`, every directory a list of children;
+//! nothing touches a block device. Limine's module loader hands the
+//! boot files over, so the ISO doubles as the system disk: `mkiso.sh`
+//! drops `/bin/busybox` and `/etc/motd` into the image, and `import`
+//! takes them here by their ISO paths. All safe Rust on top of the
+//! kernel heap - the VFS ray is "crystalized" (in-frame) by the flake
+//! policy, so this module may allocate and take locks like any
+//! task-context kernel code.
+//!
+//! One tree is shared by the backend and every node handle it handed
+//! out: the `Arc<SpinLock<Tree>>` pair. A handle keeps the tree alive
+//! even if the mount goes away - an open file survives its unmount,
+//! the way a Unix descriptor does.
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::{String, ToString};
-use alloc::vec;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use nivis_core::frame::sync::SpinLock;
+
+use crate::vfs::{FileSystem, FileType, VfsError, VfsNode};
 
 /// Node id of the root directory, fixed so boot always knows where "/" is.
 const ROOT_ID: u64 = 1;
@@ -37,28 +48,15 @@ struct Node {
     parent: u64,
 }
 
-/// Everything that can go wrong in a ramfs operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RamFsError {
-    /// No node under that path.
-    NotFound,
-    /// A directory operation hit a file, or a file operation hit a dir.
-    NotDirectory,
-    /// The path already exists and the caller wanted exclusivity.
-    AlreadyExists,
-    /// Path syntax this ramfs does not accept (`..`, empty, too long).
-    BadPath,
-    /// A directory with children was asked to go away.
-    NotEmpty,
-}
-
-struct RamFs {
+/// The tree one `RamFs` instance owns. Shared by the backend and every
+/// node handle behind an `Arc<SpinLock<Tree>>`.
+struct Tree {
     nodes: BTreeMap<u64, Node>,
     next: u64,
 }
 
-impl RamFs {
-    const fn empty() -> Self {
+impl Tree {
+    fn empty() -> Self {
         Self {
             nodes: BTreeMap::new(),
             next: 0,
@@ -74,30 +72,43 @@ impl RamFs {
         self.nodes.get(&id)
     }
 
+    /// Seeds an empty tree: the root with its fixed id, nothing else.
+    fn seed(&mut self) {
+        self.next = ROOT_ID;
+        self.nodes.insert(
+            ROOT_ID,
+            Node {
+                kind: Kind::Dir(Vec::new()),
+                name: String::new(),
+                parent: ROOT_ID,
+            },
+        );
+    }
+
     /// Walks `path` from the root, one component at a time.
-    fn resolve(&self, path: &str) -> Result<u64, RamFsError> {
+    fn resolve(&self, path: &str) -> Result<u64, VfsError> {
         let mut current = ROOT_ID;
         for component in path.split('/').filter(|c| !c.is_empty()) {
             if component == ".." || component.len() > 255 {
-                return Err(RamFsError::BadPath);
+                return Err(VfsError::BadPath);
             }
-            let Kind::Dir(children) = &self.node(current).ok_or(RamFsError::NotFound)?.kind else {
-                return Err(RamFsError::NotDirectory);
+            let Kind::Dir(children) = &self.node(current).ok_or(VfsError::NotFound)?.kind else {
+                return Err(VfsError::NotDirectory);
             };
             current = children
                 .iter()
                 .find(|&&child| self.node(child).is_some_and(|n| n.name == component))
                 .copied()
-                .ok_or(RamFsError::NotFound)?;
+                .ok_or(VfsError::NotFound)?;
         }
         Ok(current)
     }
 
     /// Creates an intermediate directory on the way to a deeper path.
-    fn ensure_dir_at(&mut self, path: &str) -> Result<u64, RamFsError> {
+    fn ensure_dir_at(&mut self, path: &str) -> Result<u64, VfsError> {
         match self.resolve(path) {
             Ok(id) => Ok(id),
-            Err(RamFsError::NotFound) => match parent_of(path) {
+            Err(VfsError::NotFound) => match parent_of(path) {
                 None => self.mkdir_under(ROOT_ID, base_name(path)),
                 Some(parent_path) => {
                     let parent = self.ensure_dir_at(parent_path)?;
@@ -108,18 +119,18 @@ impl RamFs {
         }
     }
 
-    fn mkdir_under(&mut self, parent: u64, name: &str) -> Result<u64, RamFsError> {
+    fn mkdir_under(&mut self, parent: u64, name: &str) -> Result<u64, VfsError> {
         if name.is_empty() || name == ".." || name.len() > 255 {
-            return Err(RamFsError::BadPath);
+            return Err(VfsError::BadPath);
         }
-        let Kind::Dir(children) = &self.node(parent).ok_or(RamFsError::NotFound)?.kind else {
-            return Err(RamFsError::NotDirectory);
+        let Kind::Dir(children) = &self.node(parent).ok_or(VfsError::NotFound)?.kind else {
+            return Err(VfsError::NotDirectory);
         };
         if children
             .iter()
             .any(|&c| self.node(c).is_some_and(|n| n.name == name))
         {
-            return Err(RamFsError::AlreadyExists);
+            return Err(VfsError::AlreadyExists);
         }
         let id = self.alloc_id();
         self.nodes.insert(
@@ -131,14 +142,322 @@ impl RamFs {
             },
         );
         let Kind::Dir(children) = &mut self.nodes.get_mut(&parent).expect("checked").kind else {
-            return Err(RamFsError::NotDirectory);
+            return Err(VfsError::NotDirectory);
         };
         children.push(id);
         Ok(id)
     }
+
+    /// The `O_CREAT` shape: opens the file, creating it when missing,
+    /// intermediate directories coming along on the way. A bare name
+    /// (no slash) lands in the root: mount dispatch hands back paths
+    /// relative to the mount point, and those can be one component.
+    fn create_file(&mut self, path: &str) -> Result<u64, VfsError> {
+        let parent = match parent_of(path) {
+            Some(parent_path) if !parent_path.is_empty() => self.ensure_dir_at(parent_path)?,
+            _ => ROOT_ID,
+        };
+        match self.resolve(path) {
+            Ok(id) => Ok(id),
+            Err(VfsError::NotFound) => {
+                let id = self.alloc_id();
+                self.nodes.insert(
+                    id,
+                    Node {
+                        kind: Kind::File(Vec::new()),
+                        name: base_name(path).to_string(),
+                        parent,
+                    },
+                );
+                let parent_node = self.nodes.get_mut(&parent).expect("parent exists");
+                if let Kind::Dir(children) = &mut parent_node.kind {
+                    children.push(id);
+                }
+                Ok(id)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Stores a symlink node, `Ok` idempotently when the path exists:
+    /// boot creates the link farm once, a second call is a no-op.
+    /// Bare names land in the root, like `create_file`.
+    fn create_symlink_node(&mut self, path: &str, target: &str) -> Result<u64, VfsError> {
+        if let Ok(id) = self.resolve(path) {
+            return Ok(id);
+        }
+        let parent = match parent_of(path) {
+            Some(parent_path) if !parent_path.is_empty() => self.ensure_dir_at(parent_path)?,
+            _ => ROOT_ID,
+        };
+        let id = self.alloc_id();
+        self.nodes.insert(
+            id,
+            Node {
+                kind: Kind::Symlink(target.to_string()),
+                name: base_name(path).to_string(),
+                parent,
+            },
+        );
+        let parent_node = self.nodes.get_mut(&parent).expect("parent exists");
+        if let Kind::Dir(children) = &mut parent_node.kind {
+            children.push(id);
+        }
+        Ok(id)
+    }
+
+    /// Deletes a file, or an empty directory. The ktest uses this to
+    /// leave the heap exactly where it found it.
+    fn remove(&mut self, path: &str) -> Result<(), VfsError> {
+        let id = self.resolve(path)?;
+        let (parent, empty) = {
+            let node = self.node(id).ok_or(VfsError::NotFound)?;
+            if id == ROOT_ID {
+                return Err(VfsError::BadPath);
+            }
+            let empty = match &node.kind {
+                Kind::File(_) | Kind::Symlink(_) => true,
+                Kind::Dir(children) => children.is_empty(),
+            };
+            (node.parent, empty)
+        };
+        if !empty {
+            return Err(VfsError::NotEmpty);
+        }
+        self.nodes.remove(&id);
+        if let Some(parent) = self.nodes.get_mut(&parent)
+            && let Kind::Dir(children) = &mut parent.kind
+        {
+            children.retain(|&c| c != id);
+            // An emptied directory gives its child list back: the ktest
+            // no-leak check proves every byte of a deleted file returns.
+            children.shrink_to_fit();
+        }
+        Ok(())
+    }
+
+    /// File byte count, 0 for a directory, symlink or dead node.
+    fn size(&self, id: u64) -> u64 {
+        match &self.node(id).map(|n| &n.kind) {
+            Some(Kind::File(data)) => data.len() as u64,
+            _ => 0,
+        }
+    }
+
+    /// Reads up to `buf.len()` bytes of a file from `offset`.
+    fn read_at(&self, id: u64, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        let node = self.node(id).ok_or(VfsError::NotFound)?;
+        let Kind::File(data) = &node.kind else {
+            return Err(VfsError::NotDirectory);
+        };
+        let start = (offset as usize).min(data.len());
+        let end = (start + buf.len()).min(data.len());
+        buf[..end - start].copy_from_slice(&data[start..end]);
+        Ok(end - start)
+    }
+
+    /// Writes `bytes` at `offset`, growing the file as needed. Returns
+    /// the byte count written.
+    fn write_at(&mut self, id: u64, offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
+        let node = self.nodes.get_mut(&id).ok_or(VfsError::NotFound)?;
+        let Kind::File(data) = &mut node.kind else {
+            return Err(VfsError::NotDirectory);
+        };
+        let start = offset as usize;
+        if start + bytes.len() > data.len() {
+            data.resize(start + bytes.len(), 0);
+        }
+        data[start..start + bytes.len()].copy_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    /// Empties a file, the `O_TRUNC` half of `open`.
+    fn truncate(&mut self, id: u64) -> Result<(), VfsError> {
+        let node = self.nodes.get_mut(&id).ok_or(VfsError::NotFound)?;
+        match &mut node.kind {
+            Kind::File(data) => {
+                data.clear();
+                data.shrink_to_fit();
+                Ok(())
+            }
+            _ => Err(VfsError::NotDirectory),
+        }
+    }
+
+    /// Walks a directory's children into `linux_dirent64` records.
+    ///
+    /// `index` is the cursor: how many entries the caller already
+    /// consumed. Returns `(bytes_written, next_cursor)` - the cursor is
+    /// the entry position past the last record packed into the buffer -
+    /// or `Err(NotDirectory)` when the node is not a directory.
+    fn readdir(&self, id: u64, index: u64, out: &mut [u8]) -> Result<(usize, u64), VfsError> {
+        let Kind::Dir(children) = &self.node(id).ok_or(VfsError::NotFound)?.kind else {
+            return Err(VfsError::NotDirectory);
+        };
+        let mut written = 0;
+        let mut cursor = index;
+        for (position, &child) in children.iter().enumerate().skip(index as usize) {
+            let Some(node) = self.node(child) else {
+                continue;
+            };
+            let d_type = match &node.kind {
+                Kind::Dir(_) => 4,      // DT_DIR
+                Kind::File(_) => 8,     // DT_REG
+                Kind::Symlink(_) => 10, // DT_LNK
+            };
+            let Some(step) = write_dirent(
+                &mut out[written..],
+                child,
+                position as u64 + 1,
+                d_type,
+                &node.name,
+            ) else {
+                break; // buffer full: a short read, the caller re-issues
+            };
+            written += step;
+            cursor = position as u64 + 1;
+        }
+        Ok((written, cursor))
+    }
 }
 
-static RAMFS: SpinLock<RamFs> = SpinLock::new(RamFs::empty());
+/// The first filesystem backend: an in-memory tree, mounted at the
+/// root at boot. Every handle it hands out shares its tree.
+pub struct RamFs {
+    tree: Arc<SpinLock<Tree>>,
+}
+
+impl RamFs {
+    /// A fresh, empty tree. Callers wrap it in `Arc` - the mount table
+    /// and every node handle store their own share.
+    pub fn new() -> Arc<Self> {
+        let mut tree = Tree::empty();
+        tree.seed();
+        Arc::new(RamFs {
+            tree: Arc::new(SpinLock::new(tree)),
+        })
+    }
+
+    /// The directories the first programs expect.
+    pub fn make_boot_dirs(&self) {
+        for dir in [
+            "/bin",
+            "/etc",
+            "/tmp",
+            "/dev",
+            "/mnt",
+            "/sbin",
+            "/usr/bin",
+            "/usr/sbin",
+        ] {
+            let _ = self.mkdir(dir);
+        }
+    }
+
+    /// Imports a boot file under its ISO path, creating missing
+    /// directories. The content replaces whatever the path held.
+    pub fn import(&self, iso_path: &str, bytes: &[u8]) {
+        let Ok(path) = normalize(iso_path) else {
+            return;
+        };
+        let node = match self.create(&path) {
+            Ok(node) => node,
+            Err(_) => return,
+        };
+        let _ = node.truncate();
+        let _ = node.write_at(0, bytes);
+        klog!("ramfs: imported /{} ({} bytes)", path, bytes.len());
+    }
+
+    /// Creates a symlink at `path` pointing at `target` (absolute).
+    /// Existing nodes win: boot creates the link farm once, and a
+    /// second call for the same path is a no-op, not a rewrite.
+    pub fn create_symlink(&self, path: &str, target: &str) {
+        let mut tree = self.tree.lock();
+        let _ = tree.create_symlink_node(path, target);
+    }
+}
+
+impl FileSystem for RamFs {
+    fn lookup(&self, path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
+        let id = self.tree.lock().resolve(path)?;
+        Ok(Arc::new(RamFsNode {
+            tree: self.tree.clone(),
+            id,
+        }))
+    }
+
+    fn create(&self, path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
+        let id = self.tree.lock().create_file(path)?;
+        Ok(Arc::new(RamFsNode {
+            tree: self.tree.clone(),
+            id,
+        }))
+    }
+
+    fn mkdir(&self, path: &str) -> Result<(), VfsError> {
+        let mut tree = self.tree.lock();
+        tree.ensure_dir_at(path).map(|_| ())
+    }
+
+    fn unlink(&self, path: &str) -> Result<(), VfsError> {
+        let mut tree = self.tree.lock();
+        tree.remove(path)
+    }
+}
+
+/// A `VfsNode` handle: the tree it belongs to plus the node id inside
+/// it. Every operation takes the tree lock for its duration, so a
+/// handle stays valid even if the backend itself is unmounted and
+/// dropped - the shared `Arc` keeps the tree alive.
+struct RamFsNode {
+    tree: Arc<SpinLock<Tree>>,
+    id: u64,
+}
+
+impl VfsNode for RamFsNode {
+    fn kind(&self) -> FileType {
+        let tree = self.tree.lock();
+        match tree.node(self.id).map(|n| &n.kind) {
+            Some(Kind::Dir(_)) => FileType::Dir,
+            Some(Kind::Symlink(_)) => FileType::Symlink,
+            _ => FileType::File,
+        }
+    }
+
+    fn ino(&self) -> u64 {
+        self.id
+    }
+
+    fn size(&self) -> u64 {
+        self.tree.lock().size(self.id)
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.tree.lock().read_at(self.id, offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<usize, VfsError> {
+        self.tree.lock().write_at(self.id, offset, bytes)
+    }
+
+    fn truncate(&self) -> Result<(), VfsError> {
+        self.tree.lock().truncate(self.id)
+    }
+
+    fn readdir(&self, index: u64, out: &mut [u8]) -> Result<(usize, u64), VfsError> {
+        self.tree.lock().readdir(self.id, index, out)
+    }
+
+    /// The path this symlink points at, `None` for anything else.
+    fn link_target(&self) -> Option<String> {
+        let tree = self.tree.lock();
+        match &tree.node(self.id)?.kind {
+            Kind::Symlink(target) => Some(target.clone()),
+            _ => None,
+        }
+    }
+}
 
 /// The last path component; `""` for the root itself.
 fn base_name(path: &str) -> &str {
@@ -153,14 +472,16 @@ fn parent_of(path: &str) -> Option<&str> {
 }
 
 /// Turns an absolute path (with an optional `boot():` module prefix)
-/// into the canonical form ramfs resolves: `/bin/busybox`.
-fn normalize(path: &str) -> Result<String, RamFsError> {
+/// into the canonical form ramfs resolves: `/bin/busybox`. The VFS
+/// [`crate::vfs::join`] does the plain-canonical work; this one only
+/// strips the boot protocol's prefix before handing the path over.
+fn normalize(path: &str) -> Result<String, VfsError> {
     let path = path.rsplit_once("):").map(|(_, rest)| rest).unwrap_or(path);
     let path = path.trim_start_matches('/');
     let mut cleaned = String::new();
     for component in path.split('/').filter(|c| !c.is_empty() && *c != ".") {
         if component == ".." {
-            return Err(RamFsError::BadPath);
+            return Err(VfsError::BadPath);
         }
         if !cleaned.is_empty() {
             cleaned.push('/');
@@ -168,309 +489,6 @@ fn normalize(path: &str) -> Result<String, RamFsError> {
         cleaned.push_str(component);
     }
     Ok(cleaned)
-}
-
-/// Boots the tree: root plus the directories the first programs expect.
-pub fn init() {
-    let mut fs = RAMFS.lock();
-    fs.next = ROOT_ID;
-    fs.nodes.insert(
-        ROOT_ID,
-        Node {
-            kind: Kind::Dir(Vec::new()),
-            name: String::new(),
-            parent: ROOT_ID,
-        },
-    );
-    drop(fs);
-    for dir in [
-        "/bin",
-        "/etc",
-        "/tmp",
-        "/dev",
-        "/sbin",
-        "/usr/bin",
-        "/usr/sbin",
-    ] {
-        let _ = create_dir(dir);
-    }
-}
-
-/// Imports a boot file under its ISO path, creating missing directories.
-pub fn import(iso_path: &str, bytes: &[u8]) {
-    let Ok(path) = normalize(iso_path) else {
-        return;
-    };
-    let id = match open_or_create(&path) {
-        Ok(id) => id,
-        Err(_) => return,
-    };
-    let mut fs = RAMFS.lock();
-    if let Some(node) = fs.nodes.get_mut(&id) {
-        node.kind = Kind::File(bytes.to_vec());
-    }
-    drop(fs);
-    klog!("ramfs: imported /{} ({} bytes)", path, bytes.len());
-}
-
-/// Opens a path, creating it as a file when missing. Intermediate
-/// directories come along on the way; the last component is always a
-/// file, the way `O_CREAT` behaves.
-pub fn open_or_create(path: &str) -> Result<u64, RamFsError> {
-    let mut fs = RAMFS.lock();
-    let parent_path = match parent_of(path) {
-        Some(parent) => parent,
-        None => return Err(RamFsError::BadPath),
-    };
-    let parent = if parent_path.is_empty() {
-        ROOT_ID
-    } else {
-        fs.ensure_dir_at(parent_path)?
-    };
-    match fs.resolve(path) {
-        Ok(id) => Ok(id),
-        Err(RamFsError::NotFound) => {
-            let id = fs.alloc_id();
-            fs.nodes.insert(
-                id,
-                Node {
-                    kind: Kind::File(Vec::new()),
-                    name: base_name(path).to_string(),
-                    parent,
-                },
-            );
-            let parent_node = fs.nodes.get_mut(&parent).expect("parent exists");
-            if let Kind::Dir(children) = &mut parent_node.kind {
-                children.push(id);
-            }
-            Ok(id)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-/// Resolves `path` (absolute, or relative to `cwd`) to a node id.
-pub fn lookup(cwd: &str, path: &str) -> Result<u64, RamFsError> {
-    let full = join(cwd, path);
-    let fs = RAMFS.lock();
-    fs.resolve(&full)
-}
-
-/// [`lookup`], with symlinks followed. Two hops at most: the tree is
-/// flat and boot-made, chains longer than that are a bug, not a shape.
-pub fn lookup_follow(cwd: &str, path: &str) -> Result<u64, RamFsError> {
-    let mut node = lookup(cwd, path)?;
-    for _ in 0..2 {
-        let Some(target) = link_target(node) else {
-            break;
-        };
-        node = lookup("", &target)?;
-    }
-    Ok(node)
-}
-
-/// The path a symlink node points at, `None` for anything else.
-pub fn link_target(id: u64) -> Option<String> {
-    let fs = RAMFS.lock();
-    match &fs.node(id)?.kind {
-        Kind::Symlink(target) => Some(target.clone()),
-        _ => None,
-    }
-}
-
-/// Creates a symlink at `path` pointing at `target` (absolute).
-///
-/// Existing nodes win: boot creates the link farm once, and a second
-/// call for the same path is a no-op, not a rewrite.
-pub fn create_symlink(path: &str, target: &str) {
-    let mut fs = RAMFS.lock();
-    if fs.resolve(path).is_ok() {
-        return;
-    }
-    let parent_path = match parent_of(path) {
-        Some(parent) => parent,
-        None => return,
-    };
-    let Ok(parent) = fs.ensure_dir_at(parent_path) else {
-        return;
-    };
-    let id = fs.alloc_id();
-    fs.nodes.insert(
-        id,
-        Node {
-            kind: Kind::Symlink(target.to_string()),
-            name: base_name(path).to_string(),
-            parent,
-        },
-    );
-    let parent_node = fs.nodes.get_mut(&parent).expect("parent exists");
-    if let Kind::Dir(children) = &mut parent_node.kind {
-        children.push(id);
-    }
-}
-
-/// Joins a relative path onto the cwd, then canonicalizes the result.
-pub fn join(cwd: &str, path: &str) -> String {
-    let joined = if path.starts_with('/') {
-        path.to_string()
-    } else if cwd.is_empty() {
-        format!("/{path}")
-    } else {
-        format!("{cwd}/{path}")
-    };
-    normalize(&joined).unwrap_or_default()
-}
-
-/// Creates a directory at `path` (relative to nothing - callers pass
-/// resolved paths).
-pub fn create_dir(path: &str) -> Result<(), RamFsError> {
-    let mut fs = RAMFS.lock();
-    fs.ensure_dir_at(&normalize(path)?).map(|_| ())
-}
-
-/// Deletes a file, or an empty directory. The ktest uses this to leave
-/// the heap exactly where it found it.
-pub fn delete(path: &str) -> Result<(), RamFsError> {
-    let mut fs = RAMFS.lock();
-    let id = fs.resolve(path)?;
-    let (parent, empty) = {
-        let node = fs.node(id).ok_or(RamFsError::NotFound)?;
-        if id == ROOT_ID {
-            return Err(RamFsError::BadPath);
-        }
-        let empty = match &node.kind {
-            Kind::File(_) | Kind::Symlink(_) => true,
-            Kind::Dir(children) => children.is_empty(),
-        };
-        (node.parent, empty)
-    };
-    if !empty {
-        return Err(RamFsError::NotEmpty);
-    }
-    fs.nodes.remove(&id);
-    if let Some(parent) = fs.nodes.get_mut(&parent)
-        && let Kind::Dir(children) = &mut parent.kind
-    {
-        children.retain(|&c| c != id);
-        // An emptied directory gives its child list back: the ktest
-        // no-leak check proves every byte of a deleted file returns.
-        children.shrink_to_fit();
-    }
-    Ok(())
-}
-
-/// File byte count, `None` for a directory, symlink or dead node.
-pub fn size(id: u64) -> Option<u64> {
-    let fs = RAMFS.lock();
-    match &fs.node(id)?.kind {
-        Kind::File(data) => Some(data.len() as u64),
-        Kind::Dir(_) | Kind::Symlink(_) => None,
-    }
-}
-
-/// True when the node is a directory.
-pub fn is_dir(id: u64) -> Option<bool> {
-    let fs = RAMFS.lock();
-    Some(matches!(&fs.node(id)?.kind, Kind::Dir(_)))
-}
-
-/// True when the node is a symlink, without following it.
-pub fn is_symlink(id: u64) -> Option<bool> {
-    let fs = RAMFS.lock();
-    Some(matches!(&fs.node(id)?.kind, Kind::Symlink(_)))
-}
-
-/// Reads up to `buf.len()` bytes of a file from `offset`.
-pub fn read_at(id: u64, offset: u64, buf: &mut [u8]) -> usize {
-    let mut fs = RAMFS.lock();
-    let Some(node) = fs.nodes.get_mut(&id) else {
-        return 0;
-    };
-    let Kind::File(data) = &mut node.kind else {
-        return 0;
-    };
-    let start = (offset as usize).min(data.len());
-    let end = (start + buf.len()).min(data.len());
-    buf[..end - start].copy_from_slice(&data[start..end]);
-    end - start
-}
-
-/// Writes `bytes` at `offset`, growing the file as needed. Returns the
-/// byte count written.
-pub fn write_at(id: u64, offset: u64, bytes: &[u8]) -> usize {
-    let mut fs = RAMFS.lock();
-    let Some(node) = fs.nodes.get_mut(&id) else {
-        return 0;
-    };
-    let Kind::File(data) = &mut node.kind else {
-        return 0;
-    };
-    let start = offset as usize;
-    if start + bytes.len() > data.len() {
-        data.resize(start + bytes.len(), 0);
-    }
-    data[start..start + bytes.len()].copy_from_slice(bytes);
-    bytes.len()
-}
-
-/// Empties a file, the `O_TRUNC` half of `open`.
-pub fn truncate(id: u64) {
-    let mut fs = RAMFS.lock();
-    if let Some(node) = fs.nodes.get_mut(&id)
-        && let Kind::File(data) = &mut node.kind
-    {
-        data.clear();
-    }
-}
-
-/// Whole-file read by path, for kernel-side loads of boot binaries.
-/// Symlinks are followed, so the link farm in `/bin` serves its target.
-pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    let id = lookup_follow("", path).ok()?;
-    let len = size(id)? as usize;
-    let mut buf = vec![0u8; len];
-    let got = read_at(id, 0, &mut buf);
-    buf.truncate(got);
-    Some(buf)
-}
-
-/// Walks a directory's children into `linux_dirent64` records.
-///
-/// `index` is the cursor: how many entries the caller already consumed.
-/// Returns `(bytes_written, next_cursor)` - the cursor is the entry
-/// position past the last record packed into the buffer - or `None`
-/// when the node is not a directory. The record layout is the Linux
-/// ABI's: inode, cookie-style offset, record length, type byte,
-/// NUL-terminated name - 19 bytes of fixed part, padded to 8.
-pub fn readdir(id: u64, index: u64, out: &mut [u8]) -> Option<(usize, u64)> {
-    let fs = RAMFS.lock();
-    let Kind::Dir(children) = &fs.node(id)?.kind else {
-        return None;
-    };
-    let mut written = 0;
-    let mut cursor = index;
-    for (position, &child) in children.iter().enumerate().skip(index as usize) {
-        let Some(node) = fs.node(child) else {
-            continue;
-        };
-        let d_type = match &node.kind {
-            Kind::Dir(_) => 4,      // DT_DIR
-            Kind::File(_) => 8,     // DT_REG
-            Kind::Symlink(_) => 10, // DT_LNK
-        };
-        let Some(step) = write_dirent(
-            &mut out[written..],
-            child,
-            position as u64 + 1,
-            d_type,
-            &node.name,
-        ) else {
-            break; // buffer full: a short read, the caller re-issues
-        };
-        written += step;
-        cursor = position as u64 + 1;
-    }
-    Some((written, cursor))
 }
 
 /// Writes one `linux_dirent64` record, `None` when `out` cannot hold it.
@@ -492,21 +510,11 @@ fn write_dirent(out: &mut [u8], ino: u64, off: u64, d_type: u8, name: &str) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vfs::FileSystem;
 
-    /// The test tree is the static one; each test builds its own private
-    /// instance instead of fighting the global over shared paths.
-    fn tree() -> RamFs {
-        let mut fs = RamFs::empty();
-        fs.next = ROOT_ID;
-        fs.nodes.insert(
-            ROOT_ID,
-            Node {
-                kind: Kind::Dir(Vec::new()),
-                name: String::new(),
-                parent: ROOT_ID,
-            },
-        );
-        fs
+    /// One fresh backend per test: no global tree to fight over.
+    fn fs() -> Arc<RamFs> {
+        RamFs::new()
     }
 
     #[test]
@@ -522,62 +530,55 @@ mod tests {
 
     #[test]
     fn directories_reshape_on_demand() {
-        let mut fs = tree();
-        let bin = fs.mkdir_under(ROOT_ID, "bin").expect("mkdir");
-        let id = fs.alloc_id();
-        fs.nodes.insert(
-            id,
-            Node {
-                kind: Kind::File(vec![1, 2, 3]),
-                name: "busybox".to_string(),
-                parent: bin,
-            },
-        );
-        let Kind::Dir(children) = &mut fs.nodes.get_mut(&bin).expect("exists").kind else {
-            unreachable!()
-        };
-        children.push(id);
-        let found = fs.resolve("bin/busybox").expect("resolved");
-        assert_eq!(fs.node(found).map(|n| n.name.as_str()), Some("busybox"));
-        assert!(fs.resolve("bin/missing").is_err());
+        let fs = fs();
+        let busybox = fs.create("bin/busybox").expect("created");
+        assert_eq!(busybox.kind(), FileType::File);
+        assert!(fs.lookup("bin/missing").is_err());
+        // A file in the middle of a path is refused, not walked through.
+        assert!(fs.create("bin/busybox/child").is_err());
         // Deep paths create every missing level.
-        assert!(fs.ensure_dir_at("etc/nested").is_ok());
-        assert!(fs.resolve("etc/nested").is_ok());
+        fs.mkdir("etc/nested").expect("mkdir");
+        assert_eq!(
+            fs.lookup("etc/nested").expect("resolved").kind(),
+            FileType::Dir
+        );
+        // An existing file answers `create` with the same node.
+        let again = fs.create("bin/busybox").expect("reopened");
+        assert_eq!(again.ino(), busybox.ino());
     }
 
     #[test]
-    fn symlinks_resolve_in_one_hop() {
-        let mut fs = tree();
-        let bin = fs.mkdir_under(ROOT_ID, "bin").expect("mkdir");
-        let busybox = fs.alloc_id();
-        fs.nodes.insert(
-            busybox,
-            Node {
-                kind: Kind::File(vec![0x7f]),
-                name: "busybox".to_string(),
-                parent: bin,
-            },
+    fn symlinks_store_their_target() {
+        let fs = fs();
+        let _ = fs.create("bin/busybox");
+        fs.create_symlink("bin/sh", "/bin/busybox");
+        let link = fs.lookup("bin/sh").expect("resolved");
+        assert_eq!(link.kind(), FileType::Symlink);
+        assert_eq!(link.link_target().as_deref(), Some("/bin/busybox"));
+        // Re-creating an existing path is a no-op, not a rewrite.
+        fs.create_symlink("bin/sh", "/other");
+        assert_eq!(
+            fs.lookup("bin/sh")
+                .expect("resolved")
+                .link_target()
+                .as_deref(),
+            Some("/bin/busybox")
         );
-        let link = fs.alloc_id();
-        fs.nodes.insert(
-            link,
-            Node {
-                kind: Kind::Symlink("/bin/busybox".to_string()),
-                name: "sh".to_string(),
-                parent: bin,
-            },
-        );
-        for id in [busybox, link] {
-            let Kind::Dir(children) = &mut fs.nodes.get_mut(&bin).expect("exists").kind else {
-                unreachable!()
-            };
-            children.push(id);
-        }
-        let found = fs.resolve("bin/sh").expect("resolved");
-        assert!(matches!(
-            fs.node(found).map(|n| &n.kind),
-            Some(Kind::Symlink(_))
-        ));
+    }
+
+    #[test]
+    fn file_bytes_round_trip() {
+        let fs = fs();
+        let node = fs.create("etc/motd").expect("created");
+        assert_eq!(node.write_at(0, b"nivis ramfs").expect("write"), 11);
+        let mut buf = [0u8; 16];
+        assert_eq!(node.read_at(0, &mut buf).expect("read"), 11);
+        assert_eq!(&buf[..11], b"nivis ramfs");
+        // A short read stops at the end of file.
+        assert_eq!(node.read_at(8, &mut buf).expect("read"), 3);
+        // Truncate empties it and hands the bytes back.
+        node.truncate().expect("truncate");
+        assert_eq!(node.size(), 0);
     }
 
     #[test]
@@ -596,34 +597,36 @@ mod tests {
 
     #[test]
     fn readdir_walks_children_in_order() {
-        let mut fs = tree();
-        let bin = fs.ensure_dir_at("bin").expect("mkdir");
-        for name in ["busybox", "sh"] {
-            let id = fs.alloc_id();
-            fs.nodes.insert(
-                id,
-                Node {
-                    kind: Kind::File(vec![0]),
-                    name: name.to_string(),
-                    parent: bin,
-                },
-            );
-            let Kind::Dir(children) = &mut fs.nodes.get_mut(&bin).expect("exists").kind else {
-                unreachable!()
-            };
-            children.push(id);
-        }
+        let fs = fs();
+        let _ = fs.create("bin/busybox");
+        let _ = fs.create("bin/sh");
+        let dir = fs.lookup("bin").expect("resolved");
         let mut buf = [0u8; 128];
-        let (used, cursor) = readdir(bin, 0, &mut buf).expect("dir");
+        let (used, cursor) = dir.readdir(0, &mut buf).expect("dir");
         // busybox pads to 32, sh to 24: both records fit in one call.
         assert_eq!(used, 56);
         assert_eq!(cursor, 2);
         // Starting after "busybox", only "sh" is packed.
-        let (used, cursor) = readdir(bin, 1, &mut buf).expect("dir");
+        let (used, cursor) = dir.readdir(1, &mut buf).expect("dir");
         assert_eq!(used, 24);
         assert_eq!(cursor, 2);
         let name_start = 19;
         assert_eq!(&buf[name_start..name_start + 2], b"sh");
-        assert_eq!(readdir(bin, 2, &mut buf), Some((0, 2))); // cursor at the end
+        assert_eq!(dir.readdir(2, &mut buf), Ok((0, 2))); // cursor at the end
+    }
+
+    #[test]
+    fn unlink_removes_files_and_empty_dirs_only() {
+        let fs = fs();
+        let _ = fs.create("tmp/probe.txt");
+        assert!(fs.unlink("tmp/probe.txt").is_ok());
+        assert!(fs.lookup("tmp/probe.txt").is_err());
+        // A directory with children refuses to go away.
+        let _ = fs.create("tmp/keep.txt");
+        assert_eq!(fs.unlink("tmp"), Err(VfsError::NotEmpty));
+        assert!(fs.unlink("tmp/keep.txt").is_ok());
+        assert!(fs.unlink("tmp").is_ok());
+        // The root itself is permanent.
+        assert_eq!(fs.unlink(""), Err(VfsError::BadPath));
     }
 }

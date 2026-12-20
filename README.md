@@ -22,17 +22,17 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - физическая память: bump → bitmap, свои страничные таблицы, куча ядра через `GlobalAlloc`
 - потоки ядра и вытесняющий round-robin планировщик (тик 100 Гц от PIT)
 - процессы в ring 3: GDT/TSS, SYSCALL, загрузчик ELF64, `fork` с копией адресного пространства
-- ramfs в памяти ядра, файлы приезжают с загрузочного ISO через модули Limine
+- ramfs в памяти ядра, файлы приезжают с загрузочного ISO через модули Limine; VFS-слой с таблицей монтирования - ramfs первый бекенд, ext2 следующий
 - Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`munmap`, `stat`/`lstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, заглушки uid/gid/сигналов
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm` и прочие applets через символьные ссылки
-- ktest: 31 проверка в QEMU, CI гоняет fmt/clippy/тесты/загрузку
+- ktest: 35 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run    # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest  # 31 проверка, код выхода 33 или 35
+make ktest  # 35 проверок, код выхода 33 или 35
 ```
 
 Нужен Rust (версия пинется в rust-toolchain.toml), для запуска - qemu-system-x86 и xorriso.
@@ -63,7 +63,7 @@ make ktest  # 31 проверка, код выхода 33 или 35
 crates/
 ├── nivis-core/    # кадр + mm-луч: serial, framebuffer, IDT/GDT, PIC/PIT, аллокаторы, пейджинг
 ├── nivis-abi/     # номера syscall, errno и флаги из Linux ABI
-└── nivis-kernel/  # бинарник ядра: boot, ramfs, процессы, планировщик, syscalls, ktest
+└── nivis-kernel/  # бинарник ядра: boot, vfs, ramfs, процессы, планировщик, syscalls, ktest
 boot/              # конфиги меню Limine
 scripts/           # get-limine.sh, get-busybox.sh, mkiso.sh
 docs/ARCHITECTURE.md

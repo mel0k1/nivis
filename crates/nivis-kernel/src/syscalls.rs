@@ -1,8 +1,11 @@
 //! The Linux ABI surface: the syscall dispatcher and its handlers.
 //!
-//! Roadmap phase 4, part 2 turns the part-1 skeleton into a table a real
-//! static binary can live on: file descriptors over the ramfs (`openat`,
-//! `read`, `write`, `writev`, `lseek`, `getdents64`, `close`), process
+//! Roadmap phase 5, part 1: the file half of the table now speaks the
+//! VFS ray's language instead of ramfs directly - `open`/`read`/
+//! `getdents64` resolve paths through the mount table and hold
+//! backend-owned `VfsNode` handles in their descriptors, so ext2 in
+//! part 2 joins without this layer changing. Phase 4, part 2 built the
+//! table a real static binary can live on: file descriptors, process
 //! memory (`brk`, anonymous `mmap`/`munmap`), and the process lifecycle
 //! (`fork` with a copied address space, `wait4` to collect it). The
 //! identity calls a libc startup expects - uid/gid, uname, the signal
@@ -39,12 +42,12 @@ use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
 use crate::klog;
 use crate::proc::{self, Fd, Proc};
-use crate::ramfs;
 use crate::sched;
 use crate::user;
+use crate::vfs::{self, FileType, VfsError};
 use crate::vmem::checked_backend;
 
-/// Path bytes one syscall may carry; ramfs paths are short and honest.
+/// Path bytes one syscall may carry; backend paths are short and honest.
 const PATH_CAP: usize = 512;
 /// Per-call byte budget on the kernel stack for user transfers.
 const TRANSFER_CAP: usize = 1024;
@@ -63,6 +66,20 @@ const SEEK_END: u64 = 2;
 
 fn neg(err: AbiError) -> i64 {
     -(err.errno() as i64)
+}
+
+/// Maps a VFS error onto the Linux errno the ABI layer carries. The
+/// vocabulary is one-to-one: the VFS ray speaks errno shapes on
+/// purpose, so this stays a table and never a translation essay.
+fn neg_vfs(err: VfsError) -> i64 {
+    let err = match err {
+        VfsError::NotFound => AbiError::NoSuchEntry,
+        VfsError::NotDirectory => AbiError::NotADirectory,
+        VfsError::AlreadyExists => AbiError::FileExists,
+        VfsError::NotEmpty => AbiError::NotEmpty,
+        VfsError::BadPath => AbiError::InvalidArgument,
+    };
+    neg(err)
 }
 
 /// The Rust half of the `syscall` entry. The frame stub hands over the
@@ -126,7 +143,7 @@ fn fd_of(fd: u64) -> Option<Fd> {
         p.fds
             .get(fd as usize)
             .and_then(|entry| entry.as_ref())
-            .copied()
+            .cloned()
     })
     .flatten()
 }
@@ -157,12 +174,15 @@ fn sys_read(frame: &TrapFrame) -> i64 {
     let len = core::cmp::min(count as usize, TRANSFER_CAP);
     match fd_of(fd) {
         Some(Fd::Console { readable: true, .. }) => read_console(len, buf),
-        Some(Fd::Ramfs { node, offset, .. }) => {
-            if ramfs::is_dir(node) == Some(true) {
+        Some(Fd::File { node, offset, .. }) => {
+            if node.kind() == FileType::Dir {
                 return neg(AbiError::IsADirectory);
             }
             let mut stage = vec![0u8; len];
-            let got = ramfs::read_at(node, offset, &mut stage);
+            let got = match node.read_at(offset, &mut stage) {
+                Ok(got) => got,
+                Err(err) => return neg_vfs(err),
+            };
             let moved = user::copy_to_user(buf, &stage[..got]);
             if moved != got {
                 return neg(AbiError::InvalidArgument);
@@ -204,7 +224,7 @@ fn read_console(len: usize, buf: u64) -> i64 {
 /// Moves the file cursor of an open descriptor forward.
 fn advance_cursor(fd: u64, delta: u64) {
     proc::with(sched::current_id(), |p| {
-        if let Some(Some(Fd::Ramfs { offset, .. })) = p.fds.get_mut(fd as usize) {
+        if let Some(Some(Fd::File { offset, .. })) = p.fds.get_mut(fd as usize) {
             *offset += delta;
         }
     });
@@ -233,7 +253,7 @@ fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
             klog::console_record(bytes);
             bytes.len() as i64
         }
-        Some(Fd::Ramfs {
+        Some(Fd::File {
             node,
             writable: true,
             append,
@@ -241,21 +261,24 @@ fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
         }) => {
             // Writing a directory is EISDIR in Linux, and musl's stdio
             // would retry a zero-byte write forever otherwise.
-            if ramfs::is_dir(node) == Some(true) {
+            if node.kind() == FileType::Dir {
                 return neg(AbiError::IsADirectory);
             }
             // Appends land at the end of file and move the cursor there;
             // plain writes go to wherever the cursor sits.
             let mut at = 0u64;
             proc::with(sched::current_id(), |p| {
-                if let Some(Some(Fd::Ramfs { offset, .. })) = p.fds.get_mut(fd as usize) {
+                if let Some(Some(Fd::File { offset, .. })) = p.fds.get_mut(fd as usize) {
                     if append {
-                        *offset = ramfs::size(node).unwrap_or(0);
+                        *offset = node.size();
                     }
                     at = *offset;
                 }
             });
-            let moved = ramfs::write_at(node, at, bytes);
+            let moved = match node.write_at(at, bytes) {
+                Ok(moved) => moved,
+                Err(_) => return neg(AbiError::InvalidArgument),
+            };
             advance_cursor(fd, moved as u64);
             moved as i64
         }
@@ -296,7 +319,7 @@ fn sys_writev(frame: &TrapFrame) -> i64 {
     moved_total
 }
 
-/// `openat`/`open`: ramfs paths, with create and truncate.
+/// `openat`/`open`: VFS paths, with create and truncate.
 /// `open(path, flags, mode)`: musl prefers this form over `openat` on
 /// x86-64, so it - not `openat` - is the call real binaries send.
 fn sys_open(frame: &TrapFrame) -> i64 {
@@ -314,33 +337,37 @@ fn open_common(path_ptr: u64, flags: u64) -> i64 {
     };
     let accmode = flags & open_flags::O_ACCMODE;
     let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = ramfs::join(&cwd, &path);
+    let full = vfs::join(&cwd, &path);
 
-    let node = match ramfs::lookup("", &full) {
-        Ok(node) => node,
-        Err(ramfs::RamFsError::NotFound) if flags & open_flags::O_CREAT != 0 => {
-            match ramfs::open_or_create(&full) {
-                Ok(node) => node,
-                Err(ramfs::RamFsError::AlreadyExists) => return neg(AbiError::FileExists),
-                Err(_) => return neg(AbiError::NoSuchEntry),
-            }
+    let node = if flags & open_flags::O_CREAT != 0 {
+        match vfs::resolve_or_create(&full) {
+            Ok(node) => node,
+            Err(err) => return neg_vfs(err),
         }
-        Err(ramfs::RamFsError::NotFound) => return neg(AbiError::NoSuchEntry),
-        Err(_) => return neg(AbiError::InvalidArgument),
+    } else {
+        match vfs::resolve(&full) {
+            Ok(node) => node,
+            Err(err) => return neg_vfs(err),
+        }
     };
 
-    if flags & open_flags::O_DIRECTORY != 0 && ramfs::is_dir(node) != Some(true) {
+    // A directory never opens for writing; Linux answers EISDIR even
+    // when O_CREAT asked for it and the path existed.
+    if accmode != open_flags::O_RDONLY && node.kind() == FileType::Dir {
+        return neg(AbiError::IsADirectory);
+    }
+    if flags & open_flags::O_DIRECTORY != 0 && node.kind() != FileType::Dir {
         return neg(AbiError::NotADirectory);
     }
-    if flags & open_flags::O_TRUNC != 0 && ramfs::is_dir(node) == Some(false) {
-        ramfs::truncate(node);
+    if flags & open_flags::O_TRUNC != 0 && node.kind() == FileType::File {
+        let _ = node.truncate();
     }
 
     let fd = proc::with(sched::current_id(), |p| proc::next_fd(p)).flatten();
     let Some(fd) = fd else {
         return neg(AbiError::NotPermitted); // EMFILE: the table is full
     };
-    let opened = Fd::Ramfs {
+    let opened = Fd::File {
         node,
         offset: 0,
         writable: accmode != open_flags::O_RDONLY,
@@ -391,11 +418,11 @@ fn sys_close(frame: &TrapFrame) -> i64 {
 fn sys_lseek(frame: &TrapFrame) -> i64 {
     let (fd, offset, whence) = (frame.rdi, frame.rsi as i64, frame.rdx);
     match fd_of(fd) {
-        Some(Fd::Ramfs { node, .. }) => {
+        Some(Fd::File { node, .. }) => {
             let base = match whence {
                 SEEK_SET => 0,
                 SEEK_CUR => cursor_of(fd),
-                SEEK_END => ramfs::size(node).unwrap_or(0) as i64,
+                SEEK_END => node.size() as i64,
                 _ => return neg(AbiError::InvalidArgument),
             };
             let target = base + offset;
@@ -412,9 +439,9 @@ fn sys_lseek(frame: &TrapFrame) -> i64 {
 
 fn cursor_of(fd: u64) -> i64 {
     proc::with(sched::current_id(), |p| {
-        matches!(p.fds.get(fd as usize), Some(Some(Fd::Ramfs { .. }))).then(|| {
+        matches!(p.fds.get(fd as usize), Some(Some(Fd::File { .. }))).then(|| {
             match p.fds[fd as usize] {
-                Some(Fd::Ramfs { offset, .. }) => offset as i64,
+                Some(Fd::File { offset, .. }) => offset as i64,
                 _ => 0,
             }
         })
@@ -425,7 +452,7 @@ fn cursor_of(fd: u64) -> i64 {
 
 fn set_cursor(fd: u64, value: u64) {
     proc::with(sched::current_id(), |p| {
-        if let Some(Some(Fd::Ramfs { offset, .. })) = p.fds.get_mut(fd as usize) {
+        if let Some(Some(Fd::File { offset, .. })) = p.fds.get_mut(fd as usize) {
             *offset = value;
         }
     });
@@ -766,14 +793,14 @@ fn sys_chdir(frame: &TrapFrame) -> i64 {
         return neg(AbiError::InvalidArgument);
     };
     let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = ramfs::join(&cwd, &path);
-    match ramfs::lookup("", &full) {
-        Ok(node) if ramfs::is_dir(node) == Some(true) => {
+    let full = vfs::join(&cwd, &path);
+    match vfs::resolve(&full) {
+        Ok(node) if node.kind() == FileType::Dir => {
             proc::with(sched::current_id(), |p| p.cwd = full);
             0
         }
         Ok(_) => neg(AbiError::NotADirectory),
-        Err(_) => neg(AbiError::NoSuchEntry),
+        Err(err) => neg_vfs(err),
     }
 }
 
@@ -781,15 +808,16 @@ fn sys_chdir(frame: &TrapFrame) -> i64 {
 fn sys_getdents64(frame: &TrapFrame) -> i64 {
     let (fd, buf, count) = (frame.rdi, frame.rsi, frame.rdx);
     let len = core::cmp::min(count as usize, DIRENT_BUF);
-    let Some(Fd::Ramfs { node, offset, .. }) = fd_of(fd) else {
+    let Some(Fd::File { node, offset, .. }) = fd_of(fd) else {
         return neg(AbiError::BadFileDescriptor);
     };
-    if ramfs::is_dir(node) != Some(true) {
+    if node.kind() != FileType::Dir {
         return neg(AbiError::NotADirectory);
     }
     let mut stage = vec![0u8; len];
-    let Some((written, next)) = ramfs::readdir(node, offset, &mut stage) else {
-        return neg(AbiError::NotADirectory);
+    let (written, next) = match node.readdir(offset, &mut stage) {
+        Ok(result) => result,
+        Err(err) => return neg_vfs(err),
     };
     if written > 0 {
         let moved = user::copy_to_user(buf, &stage[..written]);
@@ -869,35 +897,35 @@ const GS_BASE_MSR: u32 = 0xc000_0101;
 ///
 /// `stat` follows the link farm in `/bin` - the shell's PATH search
 /// probes candidates through it - while `lstat` reports the link node
-/// itself, S_IFLNK and all.
+/// itself, S_IFLNK and all. The node report comes off the VFS handle:
+/// ino, kind and size are whatever the owning backend recorded.
 fn sys_stat(frame: &TrapFrame) -> i64 {
     let (path_ptr, buf, follow) = (frame.rdi, frame.rsi, frame.rax == number::STAT);
     let Ok(path) = user_path(path_ptr) else {
         return neg(AbiError::InvalidArgument);
     };
     let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = ramfs::join(&cwd, &path);
+    let full = vfs::join(&cwd, &path);
     let node = if follow {
-        ramfs::lookup_follow("", &full)
+        vfs::resolve_follow(&full)
     } else {
-        ramfs::lookup("", &full)
+        vfs::resolve(&full)
     };
     let node = match node {
         Ok(node) => node,
-        Err(ramfs::RamFsError::NotFound) => return neg(AbiError::NoSuchEntry),
-        Err(_) => return neg(AbiError::InvalidArgument),
+        Err(err) => return neg_vfs(err),
     };
     let mut st = [0u8; 144];
     // st_ino, st_nlink, st_mode, st_size - the fields busybox reads.
-    st[8..16].copy_from_slice(&node.to_le_bytes());
+    st[8..16].copy_from_slice(&node.ino().to_le_bytes());
     st[16..24].copy_from_slice(&1u64.to_le_bytes());
-    let mode = match (ramfs::is_dir(node), ramfs::is_symlink(node)) {
-        (Some(true), _) => 0o040755u32, // S_IFDIR | rwxr-xr-x
-        (_, Some(true)) => 0o120777u32, // S_IFLNK | rwxrwxrwx
-        _ => 0o100755u32,               // S_IFREG | rwxr-xr-x
+    let mode = match node.kind() {
+        FileType::Dir => 0o040755u32,     // S_IFDIR | rwxr-xr-x
+        FileType::Symlink => 0o120777u32, // S_IFLNK | rwxrwxrwx
+        FileType::File => 0o100755u32,    // S_IFREG | rwxr-xr-x
     };
     st[24..28].copy_from_slice(&mode.to_le_bytes());
-    st[48..56].copy_from_slice(&ramfs::size(node).unwrap_or(0).to_le_bytes());
+    st[48..56].copy_from_slice(&node.size().to_le_bytes());
     st[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
     let moved = user::copy_to_user(buf, &st);
     if moved != st.len() {
@@ -922,16 +950,17 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
         Err(err) => return neg(err),
     };
     let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = ramfs::join(&cwd, &path);
-    let node = match ramfs::lookup_follow("", &full) {
-        Ok(node) if ramfs::is_dir(node) != Some(true) => node,
+    let full = vfs::join(&cwd, &path);
+    let node = match vfs::resolve_follow(&full) {
+        Ok(node) if node.kind() != FileType::Dir => node,
         Ok(_) => return neg(AbiError::NotADirectory),
-        Err(_) => return neg(AbiError::NoSuchEntry),
+        Err(err) => return neg_vfs(err),
     };
-    let Some(bytes) = ramfs::read_file(&full) else {
+    // The image bytes come off the same handle the lookup produced: no
+    // second resolution, no path race between the two.
+    let Some(bytes) = vfs::node_bytes(node.as_ref()) else {
         return neg(AbiError::NoSuchEntry);
     };
-    let _ = node;
     let image = match user::load_elf_exec("exec", &bytes, &argv) {
         Ok(image) => image,
         Err(_) => return neg(AbiError::ExecFormat),
@@ -952,6 +981,7 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
     let saved_rsp = image.saved_rsp;
     drop(bytes);
     drop(argv);
+    drop(node);
     drop(full);
     drop(cwd);
     drop(path);
