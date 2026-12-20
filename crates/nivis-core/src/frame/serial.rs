@@ -79,6 +79,19 @@ impl Serial {
         }
     }
 
+    /// Takes one received byte off the wire, if the FIFO holds any.
+    ///
+    /// Non-blocking by design: the console reader polls this between
+    /// scheduler sleeps instead of spinning the CPU away from other
+    /// threads.
+    pub fn try_read_byte(&self) -> Option<u8> {
+        if inb(self.port + reg::LSR) & 0x01 != 0 {
+            Some(inb(self.port + reg::DATA))
+        } else {
+            None
+        }
+    }
+
     /// Hardware self-test: the MCR loop bit routes TX back into RX.
     ///
     /// Writes one known byte, waits for it in the receive buffer and checks

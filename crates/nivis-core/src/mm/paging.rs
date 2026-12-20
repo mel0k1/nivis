@@ -167,6 +167,8 @@ pub enum PagingError {
     AlreadyMapped,
     /// The walk hit a huge-page entry where a 4 KiB mapping was asked for.
     HugePage,
+    /// The virtual address carries no translation to remove.
+    NotMapped,
     /// A misaligned or otherwise unusable argument.
     InvalidArgument,
 }
@@ -332,6 +334,39 @@ impl<'a> Mapper<'a> {
         Ok(PhysAddr::new(
             (entry & ADDR_MASK) + (virt.as_u64() % FRAME_SIZE),
         ))
+    }
+
+    /// Removes one 4 KiB translation, the leaf entry only.
+    ///
+    /// The walk stays read-only: a missing table or leaf means there was
+    /// nothing to unmap, reported as [`PagingError::NotMapped`]. The frame
+    /// behind the mapping is the caller's to free - the mapper owns
+    /// translations, not ownership of pages.
+    pub fn unmap_frame(&mut self, virt: VirtAddr) -> Result<(), PagingError> {
+        if !virt.as_u64().is_multiple_of(FRAME_SIZE) {
+            return Err(PagingError::InvalidArgument);
+        }
+        let index = Indices::from_virt(virt);
+        let mut frame = self.pml4_frame;
+        for slot in [index.pml4, index.pdpt, index.pd] {
+            let entry = self.entry_at(frame, slot).ok_or(PagingError::NotMapped)?;
+            if !Flags::from_bits(entry).contains(Flags::PRESENT) {
+                return Err(PagingError::NotMapped);
+            }
+            if Flags::from_bits(entry).contains(Flags::HUGE) {
+                return Err(PagingError::HugePage);
+            }
+            frame = entry_frame(entry);
+        }
+        let entry = self
+            .entry_at(frame, index.pt)
+            .ok_or(PagingError::NotMapped)?;
+        if !Flags::from_bits(entry).contains(Flags::PRESENT) {
+            return Err(PagingError::NotMapped);
+        }
+        let table = self.backend.table(frame)?;
+        table[index.pt] = 0;
+        Ok(())
     }
 
     /// One entry of the table in `frame`; `None` when the backend cannot

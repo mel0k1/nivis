@@ -11,10 +11,30 @@ pub enum AbiError {
     NotPermitted = 1,
     /// No such file or directory (ENOENT).
     NoSuchEntry = 2,
-    /// Bad file descriptor (EBADF).
-    BadFileDescriptor = 9,
+    /// No such process (ESRCH).
+    NoSuchProcess = 3,
+    /// Resource temporarily unavailable (EAGAIN).
+    TryAgain = 11,
+    /// No child processes (ECHILD).
+    NoChildProcess = 10,
+    /// Out of memory (ENOMEM).
+    OutOfMemory = 12,
+    /// File exists (EEXIST).
+    FileExists = 17,
+    /// Not a directory (ENOTDIR).
+    NotADirectory = 20,
+    /// Is a directory (EISDIR).
+    IsADirectory = 21,
     /// Invalid argument (EINVAL).
     InvalidArgument = 22,
+    /// Inappropriate ioctl for device (ENOTTY).
+    NotATty = 25,
+    /// Illegal seek (ESPIPE).
+    IllegalSeek = 29,
+    /// Exec format error (ENOEXEC).
+    ExecFormat = 8,
+    /// Bad file descriptor (EBADF).
+    BadFileDescriptor = 9,
     /// Function not implemented (ENOSYS).
     NotImplemented = 38,
 }
@@ -34,7 +54,11 @@ mod tests {
     fn errno_values_match_linux() {
         assert_eq!(AbiError::NotPermitted.errno(), 1);
         assert_eq!(AbiError::NoSuchEntry.errno(), 2);
+        assert_eq!(AbiError::NoChildProcess.errno(), 10);
+        assert_eq!(AbiError::OutOfMemory.errno(), 12);
+        assert_eq!(AbiError::NotADirectory.errno(), 20);
         assert_eq!(AbiError::InvalidArgument.errno(), 22);
+        assert_eq!(AbiError::NotATty.errno(), 25);
         assert_eq!(AbiError::NotImplemented.errno(), 38);
     }
 }

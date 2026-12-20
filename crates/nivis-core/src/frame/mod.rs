@@ -33,7 +33,7 @@ pub mod syscall;
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
 pub use cpu::{
     cr3_read, cr3_write, disable_interrupts, disable_local_apic, enable_interrupts, enable_nxe,
-    halt, halt_until_interrupt, invlpg, qemu_exit,
+    enable_sse, halt, halt_until_interrupt, invlpg, qemu_exit, read_msr, write_msr,
 };
 pub use fbcon::{ChannelMask, Screen};
 pub use phys::{phys_slice, phys_slice_mut, virt_slice_mut};

@@ -182,6 +182,39 @@ pub fn disable_local_apic() {
 #[cfg(not(target_arch = "x86_64"))]
 pub fn disable_local_apic() {}
 
+/// Enables the SSE instruction set for ring 3.
+///
+/// Limine hands over long mode with CR0.EM still set and CR4.OSFXSR
+/// clear, so the first `movups` a real binary executes - musl memcpys
+/// through xmm registers on every startup - would trap as #UD. Clear
+/// the emulate flag, arm the save-on-task-switch bits, and the vector
+/// units are honest machine features again.
+#[cfg(target_arch = "x86_64")]
+pub fn enable_sse() {
+    const CR0_EMULATE: u64 = 1 << 2;
+    const CR0_MONITOR_COPROC: u64 = 1 << 1;
+    const CR4_OS_FXSR: u64 = 1 << 9;
+    const CR4_OS_XMM_EXCEPTION: u64 = 1 << 10;
+
+    let mut cr0: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+        cr0 &= !CR0_EMULATE;
+        cr0 |= CR0_MONITOR_COPROC;
+        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nomem, nostack));
+    }
+    let mut cr4: u64;
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        cr4 |= CR4_OS_FXSR | CR4_OS_XMM_EXCEPTION;
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nomem, nostack));
+    }
+}
+
+/// Non-x86 builds only reach this through host tests.
+#[cfg(not(target_arch = "x86_64"))]
+pub fn enable_sse() {}
+
 /// Turns on EFER.NXE so the no-execute bit is honored in page tables.
 ///
 /// An entry with bit 63 set while NXE is off faults as a reserved-bit
@@ -202,7 +235,7 @@ pub fn enable_nxe() {
 pub fn enable_nxe() {}
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn read_msr(msr: u32) -> u64 {
+pub fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     unsafe {
         core::arch::asm!(
@@ -217,7 +250,7 @@ pub(crate) fn read_msr(msr: u32) -> u64 {
 }
 
 #[cfg(target_arch = "x86_64")]
-pub(crate) fn write_msr(msr: u32, value: u64) {
+pub fn write_msr(msr: u32, value: u64) {
     unsafe {
         core::arch::asm!(
             "wrmsr",
