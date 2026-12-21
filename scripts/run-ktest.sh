@@ -45,7 +45,7 @@ status=0
 # a CI artifact once the guest exits.
 rm -f build/ktest-monitor.sock
 # shellcheck disable=SC2086
-qemu-system-x86_64 -M pc -m 1G $QEMU_BIOS_DIRS \
+qemu-system-x86_64 -M pc -m 1G ${QEMU_BIOS_DIRS:-} \
     -cdrom build/nivis.iso \
     -drive file=build/ext2.img,if=ide,format=raw \
     -drive if=none,id=dv0,file=build/ext2-virtio.img,format=raw \
