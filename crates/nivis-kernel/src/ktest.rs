@@ -2,12 +2,14 @@
 //! by the phase 2 checks - physical allocators, the heap and paging -
 //! by the phase 3 checks: kernel threads and the preemptive tick - and
 //! by phase 4, part 1: a real Linux-ABI ELF loaded into ring 3 - and
-//! by phase 5, part 2: the ext2 disk behind the VFS mount table.
+//! by phase 5, part 2: the ext2 disk behind the VFS mount table - and
+//! by phase 5, part 3: the dynamic pair, a PIE busybox and the musl
+//! ld.so it names, run straight off the disk.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
 //! red over the serial journal and exits QEMU through the `isa-debug-exit`
-//! device, so CI gets a deterministic status: 40 green, 41 red.
+//! device, so CI gets a deterministic status: 45 green, 46 red.
 //!
 //! Allocator checks run against the live physical allocator and must
 //! leave it as they found it: every check that allocates hands the
@@ -39,7 +41,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 40] = [
+const CHECKS: [Check; 45] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -79,6 +81,11 @@ const CHECKS: [Check; 40] = [
     ("ext2-readdir", check_ext2_readdir),
     ("ext2-read-file", check_ext2_read_file),
     ("busybox-ext2-root", check_busybox_ext2),
+    ("elf-dynamic-parse", check_elf_dynamic_parse),
+    ("elf-interp-load", check_elf_interp_load),
+    ("ext2-libc-symlink", check_ext2_libc_symlink),
+    ("busybox-dyn-greeting", check_busybox_dyn_greeting),
+    ("busybox-dyn-exit-code", check_busybox_dyn_exit_code),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -648,7 +655,7 @@ fn check_user_elf_run(_info: &BootInfo) -> bool {
         return false;
     };
     let id = sched::reserve_task_id();
-    proc::create(id, image.brk);
+    proc::create(id, image.brk, user::mmap_region_top());
     let Ok(id) = sched::spawn_user_reserved(
         id,
         sched::UserTask {
@@ -682,7 +689,7 @@ fn run_elf(path: &'static str, argv: &[&str]) -> Result<i32, ()> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let image = user::load_elf_argv(name, &bytes, argv).map_err(|_| ())?;
     let id = sched::reserve_task_id();
-    proc::create(id, image.brk);
+    proc::create(id, image.brk, image.mmap_top);
     sched::spawn_user_reserved(
         id,
         sched::UserTask {
@@ -937,6 +944,132 @@ fn check_busybox_ext2(_info: &BootInfo) -> bool {
     ) && klog::console_contains("nivis-ext2-marker");
     let unmounted = vfs::unmount("/mnt").is_ok();
     cat && listing && exec && unmounted
+}
+
+// ---- phase 5, part 3: dynamic linking off the disk ----
+
+/// The disk's dynamic binary, staged by `mkext2.sh`: the Alpine PIE
+/// busybox whose PT_INTERP names the musl loader under /lib.
+const DYN_BUSYBOX_PATH: &str = "/mnt/bin/busybox-dyn";
+/// The greeting the dynamic run must print for the transcript to prove.
+const DYN_GREETING: &str = "hi from dynamic nivis";
+
+/// Mounts the ext2 fixture twice: at `/mnt` for the binary, and at
+/// `/lib` - the interpreter path the Alpine binary spells lives there,
+/// exactly the layout a real root carries. Both mounts come off the
+/// same disk; independent readers of a read-only fs. A half-mount is
+/// rolled back, so a failing check never leaves `/mnt` behind for the
+/// next one to trip over.
+fn mount_ext2_dyn() -> bool {
+    let Ok(disk) = ext2::Ext2Fs::mount() else {
+        return false;
+    };
+    if vfs::mount("/mnt", disk).is_err() {
+        return false;
+    }
+    let Ok(disk) = ext2::Ext2Fs::mount() else {
+        let _ = vfs::unmount("/mnt");
+        return false;
+    };
+    if vfs::mount("/lib", disk).is_err() {
+        let _ = vfs::unmount("/mnt");
+        return false;
+    }
+    true
+}
+
+/// Unmounts both, unconditionally - the closing no-leak check compares
+/// baselines a leftover mount would skew.
+fn unmount_ext2_dyn() -> bool {
+    vfs::unmount("/mnt").is_ok() && vfs::unmount("/lib").is_ok()
+}
+
+/// The disk's dynamic binary parses at the ELF level: ET_DYN, a
+/// PT_INTERP naming the mounted /lib loader, and a DT_NEEDED entry for
+/// the musl libc - walked through the string table the way ld.so does
+/// before anything is mapped.
+fn check_elf_dynamic_parse(_info: &BootInfo) -> bool {
+    let Some(bytes) = vfs::read_file(DYN_BUSYBOX_PATH) else {
+        return false;
+    };
+    user::elf_type(&bytes) == Some(user::ELF_ET_DYN)
+        && user::interp_path(&bytes).as_deref() == Some("/lib/ld-musl-x86_64.so.1")
+        && user::dynamic_needed(&bytes)
+            .iter()
+            .any(|name| name == "libc.musl-x86_64.so.1")
+}
+
+/// A kernel-side full load of the dynamic pair: the loader maps the PIE
+/// busybox at the image floor, reads the interpreter through the VFS
+/// and maps it at the top of the mmap region - the entry moves to
+/// ld.so, AT_BASE names its load address, the region top moves below
+/// it. Every frame is released again before the check returns.
+fn check_elf_interp_load(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let loaded = (|| -> Option<bool> {
+        let bytes = vfs::read_file(DYN_BUSYBOX_PATH)?;
+        let image = user::load_elf("busybox-dyn", &bytes).ok()?;
+        let ok = image.interp_base > image.brk
+            && image.interp_base < user::mmap_region_top()
+            && image.mmap_top == image.interp_base;
+        user::release_space(image.space);
+        Some(ok)
+    })()
+    .unwrap_or(false);
+    unmount_ext2_dyn() && loaded
+}
+
+/// The libc symlink: the image carries musl's own layout - the loader
+/// file plus `libc.musl-x86_64.so.1` pointing at it - and the ext2
+/// backend resolves the hop. Same inode, same bytes: the identity musl
+/// uses to recognize its own loader and never map libc twice.
+fn check_ext2_libc_symlink(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let link = vfs::resolve("/mnt/lib/libc.musl-x86_64.so.1").map(|node| node.kind());
+    let loader = vfs::read_file("/mnt/lib/ld-musl-x86_64.so.1");
+    let libc = vfs::read_file("/mnt/lib/libc.musl-x86_64.so.1");
+    let same_target = match (
+        vfs::resolve_follow("/mnt/lib/ld-musl-x86_64.so.1"),
+        vfs::resolve_follow("/mnt/lib/libc.musl-x86_64.so.1"),
+    ) {
+        (Ok(direct), Ok(via_link)) => {
+            direct.kind() == FileType::File && direct.ino() == via_link.ino()
+        }
+        _ => false,
+    };
+    let ok = link.is_ok_and(|kind| kind == FileType::Symlink)
+        && libc == loader
+        && loader.as_ref().is_some_and(|bytes| bytes.len() > 500_000)
+        && same_target;
+    unmount_ext2_dyn() && ok
+}
+
+/// The criterion of the phase: a dynamically linked musl program runs
+/// to completion in ring 3 - ld.so relocates itself and libc, the
+/// applet prints its greeting through the real write syscall, and the
+/// transcript proves the bytes.
+fn check_busybox_dyn_greeting(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let run = run_elf(DYN_BUSYBOX_PATH, &["busybox", "echo", DYN_GREETING]);
+    let ok = matches!(run, Ok(0)) && klog::console_contains(DYN_GREETING);
+    unmount_ext2_dyn() && ok
+}
+
+/// The exit code crosses the dynamic boundary too: `false` exits 1 -
+/// libc startup, applet dispatch and the wait4 report all had to work
+/// for a nonzero status to arrive honest.
+fn check_busybox_dyn_exit_code(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let run = run_elf(DYN_BUSYBOX_PATH, &["busybox", "false"]);
+    unmount_ext2_dyn() && matches!(run, Ok(1))
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

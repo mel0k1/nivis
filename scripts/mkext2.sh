@@ -9,15 +9,22 @@ ROOTFS="$ROOT/build/ext2-root"
 SIZE=${1:-8}
 
 # The same busybox the ISO carries: identical bytes let the read check
-# compare the ext2 copy against the ramfs twin.
+# compare the ext2 copy against the ramfs twin. The dynamic pair - the
+# Alpine PIE busybox and the musl loader/libc under /lib - rides along
+# for the phase 5 part 3 checks.
 "$ROOT/scripts/get-busybox.sh" >/dev/null
+"$ROOT/scripts/get-dynamic.sh" >/dev/null
 
 rm -rf "$ROOTFS"
-mkdir -p "$ROOTFS/bin" "$ROOTFS/etc" "$ROOTFS/tmp"
+mkdir -p "$ROOTFS/bin" "$ROOTFS/etc" "$ROOTFS/tmp" "$ROOTFS/lib"
 cp "$ROOT/third_party/busybox/busybox" "$ROOTFS/bin/busybox"
+cp "$ROOT/third_party/dyn/bin/busybox" "$ROOTFS/bin/busybox-dyn"
+cp "$ROOT/third_party/dyn/lib/ld-musl-x86_64.so.1" "$ROOTFS/lib/ld-musl-x86_64.so.1"
+ln -s ld-musl-x86_64.so.1 "$ROOTFS/lib/libc.musl-x86_64.so.1"
 printf 'nivis ext2: phase 5 part 2\n' > "$ROOTFS/etc/motd"
 
 # mke2fs populates straight from the directory (-d): rev 1, 1-KiB
 # blocks, 128-byte inodes, no journal, `lost+found` comes free.
-mke2fs -q -F -t ext2 -b 1024 -I 128 -N 96 -d "$ROOTFS" "$IMG" "${SIZE}M"
+# Symlinks in the tree go in as symlinks.
+mke2fs -q -F -t ext2 -b 1024 -I 128 -N 128 -d "$ROOTFS" "$IMG" "${SIZE}M"
 echo "built $IMG"

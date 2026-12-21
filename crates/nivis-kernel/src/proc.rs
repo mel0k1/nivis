@@ -61,8 +61,10 @@ static PROCS: SpinLock<BTreeMap<u64, Proc>> = SpinLock::new(BTreeMap::new());
 pub const MAX_FDS: usize = 64;
 
 /// Creates the process entry for a freshly spawned task: three console
-/// descriptors, cwd at the root, heap break from the loader.
-pub fn create(id: u64, brk: u64) {
+/// descriptors, cwd at the root, heap break and mmap region top from
+/// the loader - the top sits lower than the stack when the image
+/// carries an ELF interpreter.
+pub fn create(id: u64, brk: u64, mmap_top: u64) {
     let mut procs = PROCS.lock();
     procs.insert(
         id,
@@ -71,7 +73,7 @@ pub fn create(id: u64, brk: u64) {
             cwd: String::new(),
             brk,
             brk_floor: brk,
-            mmap_top: crate::user::mmap_region_top(),
+            mmap_top,
         },
     );
 }
@@ -95,7 +97,7 @@ pub fn release(id: u64) {
 /// boot - before any ktest heap baseline - makes it permanent kernel
 /// infrastructure, the same way the scheduler's task table reserve is.
 pub fn warm_up() {
-    create(u64::MAX, 0);
+    create(u64::MAX, 0, 0);
     release(u64::MAX);
 }
 

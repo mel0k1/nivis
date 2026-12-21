@@ -28,6 +28,7 @@
 //! [`crate::user::copy_from_user`]/[`copy_to_user`] - page translations
 //! of the task's own tables, a hostile pointer costs an errno.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -108,15 +109,18 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::CLOSE => sys_close(frame),
         number::LSEEK => sys_lseek(frame),
         number::MMAP => sys_mmap(frame),
-        number::MPROTECT => 0, // rights are already per-page; nothing to change
+        number::MPROTECT => sys_mprotect(frame),
         number::MUNMAP => sys_munmap(frame),
         number::BRK => sys_brk(frame),
         number::RT_SIGACTION | number::RT_SIGPROCMASK => 0, // signals: accepted, never delivered
         number::IOCTL => neg(AbiError::NotATty),
+        number::PREAD64 => sys_pread64(frame),
+        number::READV => sys_readv(frame),
         number::WRITEV => sys_writev(frame),
         number::GETUID | number::GETEUID | number::GETGID | number::GETEGID => 0,
         number::DUP2 => sys_dup2(frame),
         number::STAT | number::LSTAT => sys_stat(frame),
+        number::FSTAT => sys_fstat(frame),
         number::EXECVE => sys_execve(frame),
         number::SETUID | number::SETGID => 0, // single-user: nobody to drop
         number::ARCH_PRCTL => sys_arch_prctl(frame),
@@ -286,6 +290,84 @@ fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
         }
         _ => neg(AbiError::BadFileDescriptor),
     }
+}
+
+/// `pread64(fd, buf, count, offset)`: a read that skips the cursor -
+/// the shape ld.so uses to pick program headers off a library fd
+/// without disturbing the stream position.
+fn sys_pread64(frame: &TrapFrame) -> i64 {
+    let (fd, buf, count, offset) = (frame.rdi, frame.rsi, frame.rdx as usize, frame.r10);
+    let mut stage = vec![0u8; count.min(TRANSFER_CAP)];
+    let Some(Fd::File { node, .. }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    let got = match node.read_at(offset, &mut stage) {
+        Ok(got) => got,
+        Err(err) => return neg_vfs(err),
+    };
+    let moved = user::copy_to_user(buf, &stage[..got]);
+    if moved != got {
+        return neg(AbiError::InvalidArgument);
+    }
+    got as i64
+}
+
+/// `readv(fd, iov, iovcnt)`: one read scattered across buffers - the
+/// mirror of `writev`. Files only: ld.so scatters library reads, and
+/// the console's blocking single-slice contract adds nothing here.
+fn sys_readv(frame: &TrapFrame) -> i64 {
+    let (fd, iov, iovcnt) = (frame.rdi, frame.rsi, frame.rdx as usize);
+    if iovcnt == 0 || iovcnt > IOV_MAX {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut table = [0u8; IOV_MAX * 16];
+    let copied = user::copy_from_user(iov, &mut table[..iovcnt * 16]);
+    if copied != iovcnt * 16 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let spans: Vec<(u64, usize)> = table[..iovcnt * 16]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|pair| {
+            (
+                u64::from_le_bytes(pair[0..8].try_into().expect("chunk is 16 bytes")),
+                u64::from_le_bytes(pair[8..16].try_into().expect("chunk is 16 bytes")) as usize,
+            )
+        })
+        .collect();
+    let total: usize = spans.iter().map(|(_, len)| len).sum();
+    if total == 0 {
+        return 0;
+    }
+    let Some(Fd::File { node, offset, .. }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    if node.kind() == FileType::Dir {
+        return neg(AbiError::IsADirectory);
+    }
+    let mut stage = vec![0u8; total.min(TRANSFER_CAP)];
+    let got = match node.read_at(offset, &mut stage) {
+        Ok(got) => got,
+        Err(err) => return neg_vfs(err),
+    };
+    let mut left = &stage[..got];
+    let mut moved_total = 0usize;
+    for (base, len) in spans {
+        let take = left.len().min(len);
+        if take == 0 {
+            break;
+        }
+        if user::copy_to_user(base, &left[..take]) != take {
+            return neg(AbiError::InvalidArgument);
+        }
+        left = &left[take..];
+        moved_total += take;
+    }
+    if moved_total > 0 {
+        advance_cursor(fd, got as u64);
+    }
+    moved_total as i64
 }
 
 /// `writev(fd, iov, iovcnt)`: gather scattered buffers into one stream.
@@ -530,22 +612,44 @@ fn sys_fork(frame: &TrapFrame) -> i64 {
     id as i64
 }
 
-/// `mmap(addr, len, prot, flags, fd, off)`: anonymous pages only, the
-/// region grows down from below the process stack.
+/// `mmap(addr, len, prot, flags, fd, off)`: anonymous pages, and now
+/// file-backed ones - the call ld.so leans on to load libc.
 ///
 /// A fixed mapping must be page-aligned, clear of the image and the
 /// heap, inside the lower half. A free pick slides `mmap_top` down and
 /// remembers it, so later mappings and `brk` never meet. Every fresh
 /// frame is zeroed - the allocator recycles, Linux promises zeros.
+///
+/// A file mapping is private and copy-at-map-time: the bytes the file
+/// still carries past `off` land in the fresh pages once, the tail
+/// past EOF reads as zeros - the promise musl's bss relies on - and the
+/// filesystems mounted today are read-only, so no writeback question
+/// can even arise.
 fn sys_mmap(frame: &TrapFrame) -> i64 {
-    let (addr, len, prot, flags, fd) = (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
+    let (addr, len, prot, flags, fd, off) = (
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    );
     if len == 0 {
         return neg(AbiError::InvalidArgument);
     }
     let anonymous = flags & prot_flags::MAP_ANONYMOUS != 0 || fd == u64::MAX;
+    // The file's surviving bytes, staged before any page is mapped so a
+    // read failure costs nothing to undo.
+    let mut file_bytes = Vec::new();
     if !anonymous {
-        // File-backed mappings wait for a phase with real demand.
-        return neg(AbiError::NotImplemented);
+        if off % FRAME_SIZE != 0 {
+            return neg(AbiError::InvalidArgument);
+        }
+        let node = match fd_of(fd) {
+            Some(Fd::File { node, .. }) => node,
+            _ => return neg(AbiError::BadFileDescriptor),
+        };
+        let take = node.size().saturating_sub(off).min(len) as usize;
+        file_bytes = vec![0u8; take];
+        match node.read_at(off, &mut file_bytes) {
+            Ok(got) => file_bytes.truncate(got),
+            Err(_) => return neg_vfs(VfsError::Io),
+        }
     }
     let span = len.next_multiple_of(FRAME_SIZE);
     let stack_base = user::mmap_region_top();
@@ -601,6 +705,13 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
                     hhdm,
                 ) {
                     bytes.fill(0);
+                    // This page's slice of the file, on top of the
+                    // zeroed frame - the copy-at-map-time contract.
+                    let from = (page - start) as usize * FRAME_SIZE as usize;
+                    if from < file_bytes.len() {
+                        let to = (from + FRAME_SIZE as usize).min(file_bytes.len());
+                        bytes[..to - from].copy_from_slice(&file_bytes[from..to]);
+                    }
                 }
                 mapped.push(page);
             }
@@ -615,6 +726,58 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
         proc::with(sched::current_id(), |p| p.mmap_top = start);
     }
     start as i64
+}
+
+/// `mprotect(addr, len, prot)`: real rights surgery on mapped pages -
+/// the RELRO narrowing ld.so applies after relocation, the
+/// per-segment narrowing after a file map. Every page in the range
+/// must already be mapped (Linux answers ENOMEM otherwise); the flags
+/// flip in place on the same frames, contents untouched. A PROT_NONE
+/// page stays present-but-read-only here: the flag vocabulary has no
+/// read denial, and nothing in the musl startup path needs one.
+fn sys_mprotect(frame: &TrapFrame) -> i64 {
+    let (addr, len, prot) = (frame.rdi, frame.rsi, frame.rdx);
+    if addr % FRAME_SIZE != 0 || addr < FRAME_SIZE {
+        return neg(AbiError::InvalidArgument);
+    }
+    if len == 0 {
+        return 0;
+    }
+    let span = len.next_multiple_of(FRAME_SIZE);
+    if addr
+        .checked_add(span)
+        .is_none_or(|end| end > user::mmap_region_top())
+    {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut rights = Flags::USER;
+    if prot & prot_flags::PROT_WRITE != 0 {
+        rights = rights.union(Flags::WRITABLE);
+    }
+    if prot & prot_flags::PROT_EXEC == 0 {
+        rights = rights.union(Flags::NO_EXECUTE);
+    }
+    let mut backend = checked_backend();
+    let mut mapper = Mapper::at_root(&mut backend, sched::current_space());
+    // Linux semantics: the whole range must be mapped, or nothing moves.
+    let mut pages: Vec<(u64, u64)> = Vec::new();
+    for page in (addr..addr + span).step_by(FRAME_SIZE as usize) {
+        match mapper.translate(VirtAddr::new(page)) {
+            Ok(phys) => pages.push((page, phys.as_u64())),
+            Err(_) => return neg(AbiError::OutOfMemory), // ENOMEM
+        }
+    }
+    // Re-map every page onto its own frame with the new rights.
+    for (page, phys) in pages {
+        if mapper.unmap_frame(VirtAddr::new(page)).is_err()
+            || mapper
+                .map_frame(VirtAddr::new(page), phys / FRAME_SIZE, rights)
+                .is_err()
+        {
+            return neg(AbiError::OutOfMemory);
+        }
+    }
+    0
 }
 
 /// Gives back the pages a failed `mmap` already laid down.
@@ -899,8 +1062,7 @@ const GS_BASE_MSR: u32 = 0xc000_0101;
 ///
 /// `stat` follows the link farm in `/bin` - the shell's PATH search
 /// probes candidates through it - while `lstat` reports the link node
-/// itself, S_IFLNK and all. The node report comes off the VFS handle:
-/// ino, kind and size are whatever the owning backend recorded.
+/// itself, S_IFLNK and all. The node report comes off the VFS handle.
 fn sys_stat(frame: &TrapFrame) -> i64 {
     let (path_ptr, buf, follow) = (frame.rdi, frame.rsi, frame.rax == number::STAT);
     let Ok(path) = user_path(path_ptr) else {
@@ -917,8 +1079,19 @@ fn sys_stat(frame: &TrapFrame) -> i64 {
         Ok(node) => node,
         Err(err) => return neg_vfs(err),
     };
+    let st = fill_stat(node.as_ref());
+    let moved = user::copy_to_user(buf, &st);
+    if moved != st.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// The x86-64 `stat` image off a VFS handle: st_ino, st_nlink,
+/// st_mode, st_size - the fields busybox reads, laid out at the Linux
+/// offsets.
+fn fill_stat(node: &dyn vfs::VfsNode) -> [u8; 144] {
     let mut st = [0u8; 144];
-    // st_ino, st_nlink, st_mode, st_size - the fields busybox reads.
     st[8..16].copy_from_slice(&node.ino().to_le_bytes());
     st[16..24].copy_from_slice(&1u64.to_le_bytes());
     let mode = match node.kind() {
@@ -929,6 +1102,24 @@ fn sys_stat(frame: &TrapFrame) -> i64 {
     st[24..28].copy_from_slice(&mode.to_le_bytes());
     st[48..56].copy_from_slice(&node.size().to_le_bytes());
     st[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+    st
+}
+
+/// `fstat(fd, buf)`: the same report, by descriptor. ld.so stats every
+/// library fd before it maps - this call sits on the dynamic startup
+/// path - and the console triplet answers as the character device it
+/// is, S_IFCHR and no size.
+fn sys_fstat(frame: &TrapFrame) -> i64 {
+    let buf = frame.rsi;
+    let st = match fd_of(frame.rdi) {
+        Some(Fd::File { node, .. }) => fill_stat(node.as_ref()),
+        Some(Fd::Console { .. }) => {
+            let mut st = [0u8; 144];
+            st[24..28].copy_from_slice(&0o020666u32.to_le_bytes()); // S_IFCHR | rw-rw-rw-
+            st
+        }
+        None => return neg(AbiError::BadFileDescriptor),
+    };
     let moved = user::copy_to_user(buf, &st);
     if moved != st.len() {
         return neg(AbiError::InvalidArgument);
@@ -963,16 +1154,19 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
     let Some(bytes) = vfs::node_bytes(node.as_ref()) else {
         return neg(AbiError::NoSuchEntry);
     };
-    let image = match user::load_elf_exec("exec", &bytes, &argv) {
+    // AT_EXECFN carries the path execve resolved - the fact a libc's
+    // program name rides on - with the leading slash back.
+    let image = match user::load_elf_exec(&format!("/{full}"), &bytes, &argv) {
         Ok(image) => image,
         Err(_) => return neg(AbiError::ExecFormat),
     };
     // New memory layout, old identity: fds, cwd and the process id all
-    // survive; the break and the mmap region reset with the image.
+    // survive; the break and the mmap region reset with the image -
+    // lower than usual when an interpreter claimed the region top.
     proc::with(sched::current_id(), |p| {
         p.brk = image.brk;
         p.brk_floor = image.brk;
-        p.mmap_top = user::mmap_region_top();
+        p.mmap_top = image.mmap_top;
     });
     let old = sched::exec_replace(image.space, image.saved_rsp);
     user::release_space(old);

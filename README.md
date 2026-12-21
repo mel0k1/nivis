@@ -23,16 +23,17 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - потоки ядра и вытесняющий round-robin планировщик (тик 100 Гц от PIT)
 - процессы в ring 3: GDT/TSS, SYSCALL, загрузчик ELF64, `fork` с копией адресного пространства
 - ramfs в памяти ядра, файлы приезжают с загрузочного ISO через модули Limine; VFS-слой с таблицей монтирования: ramfs корень, ext2 read-only на диске (ATA PIO LBA48: суперблок, группы, иноды, каталоги, симлинки) - busybox читает и исполняется с ext2
-- Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`munmap`, `stat`/`lstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, заглушки uid/gid/сигналов
-- в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm` и прочие applets через символьные ссылки
-- ktest: 40 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку
+- динамическая линковка: ET_DYN/PIE, загрузчик читает PT_INTERP, маппит ld.so через VFS рядом со стеком и отдаёт ему auxv (AT_BASE/AT_PHDR/AT_ENTRY/AT_EXECFN/AT_RANDOM); musl и динамический busybox (Alpine) работают с ext2-диска, libc за симлинком
+- Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`mprotect`/`munmap` (mmap - и file-backed), `stat`/`lstat`/`fstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, заглушки uid/gid/сигналов
+- в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие
+- ktest: 45 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run    # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest  # 40 проверок, код выхода 33 или 35
+make ktest  # 45 проверок, код выхода 33 или 35
 ```
 
 Нужен Rust (версия пинется в rust-toolchain.toml), для запуска - qemu-system-x86, xorriso и e2fsprogs.

@@ -18,6 +18,11 @@ pub mod number {
     pub const RT_SIGACTION: u64 = 13;
     pub const RT_SIGPROCMASK: u64 = 14;
     pub const IOCTL: u64 = 16;
+    /// `pread64`: the at-offset read ld.so uses to pick program
+    /// headers off a library fd without moving its cursor.
+    pub const PREAD64: u64 = 17;
+    /// `readv`: the scatter read musl stdio and ld.so both send.
+    pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
     pub const GETUID: u64 = 24;
     pub const DUP2: u64 = 33;
@@ -33,6 +38,10 @@ pub mod number {
     pub const GETEGID: u64 = 108;
     pub const GETPPID: u64 = 110;
     pub const STAT: u64 = 4;
+    /// `fstat`: the same inode report, by descriptor. ld.so stats every
+    /// library fd before it maps - this call is part of the dynamic
+    /// startup path, not a luxury.
+    pub const FSTAT: u64 = 5;
     pub const LSTAT: u64 = 6;
     pub const EXECVE: u64 = 59;
     pub const WAIT4: u64 = 61;
@@ -98,6 +107,8 @@ mod tests {
         assert_eq!(super::number::READ, 0);
         assert_eq!(super::number::WRITE, 1);
         assert_eq!(super::number::MMAP, 9);
+        assert_eq!(super::number::FSTAT, 5);
+        assert_eq!(super::number::MPROTECT, 10);
         assert_eq!(super::number::GETDENTS64, 217);
         assert_eq!(super::number::OPENAT, 257);
         assert_eq!(super::number::ARCH_PRCTL, 158);

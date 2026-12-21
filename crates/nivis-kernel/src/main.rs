@@ -234,7 +234,7 @@ fn spawn_shell() {
     match user::load_elf_argv("sh", &bytes, &["sh"]) {
         Ok(image) => {
             let id = sched::reserve_task_id();
-            proc::create(id, image.brk);
+            proc::create(id, image.brk, image.mmap_top);
             let task = sched::UserTask {
                 name: "sh",
                 address_space: image.space,

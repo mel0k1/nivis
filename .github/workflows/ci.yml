@@ -68,7 +68,7 @@ jobs:
         run: ./scripts/mkext2.sh
 
       - name: Boot in QEMU (ktest)
-        # isa-debug-exit ends QEMU with an odd status: 40 green, 41 red.
+        # isa-debug-exit ends QEMU with an odd status: 45 green, 46 red.
         # The non-zero exit must be caught explicitly, bash -e is in effect.
         run: |
           qemu-system-x86_64 -M pc -m 1G \
@@ -78,7 +78,7 @@ jobs:
             -nographic -no-reboot > serial.log || status=$?
           cat serial.log
           test "${status:-1}" -eq 33
-          grep -q "ktest: 40/40 PASS" serial.log
+          grep -q "ktest: 45/45 PASS" serial.log
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
