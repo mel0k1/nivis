@@ -23,6 +23,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use crate::sched;
 use nivis_core::frame::virtio_net_send;
+use nivis_core::mm::slab::SlabCache;
 
 /// The virtio card's MAC, copied at boot probe; `None` until then.
 static OUR_MAC: SpinLock<Option<Mac>> = SpinLock::new(None);
@@ -162,10 +163,13 @@ struct UdpSock {
     rx: Vec<(Ipv4, Vec<u8>)>,
 }
 
-/// The socket registry: fixed slots, no registry heap. Slot ids are
-/// what the ABI's descriptors carry behind [`crate::proc::Fd::Socket`].
-static TCP_SOCKETS: SpinLock<[Option<TcpSock>; 4]> = SpinLock::new([None, None, None, None]);
-static UDP_SOCKETS: SpinLock<[Option<UdpSock>; 4]> = SpinLock::new([None, None, None, None]);
+/// The socket registries: slab caches over one region each, claimed
+/// at boot before any baseline the no-leak checks compare. Slot ids
+/// are what the ABI's descriptors carry behind
+/// [`crate::proc::Fd::Socket`]; O(1) alloc/free replaces the hand-rolled
+/// pool the task table had been since phase 3.
+static TCP_SOCKETS: SpinLock<Option<SlabCache<TcpSock, 4>>> = SpinLock::new(None);
+static UDP_SOCKETS: SpinLock<Option<SlabCache<UdpSock, 4>>> = SpinLock::new(None);
 /// Ephemeral port source; wraps well before the range ends.
 static NEXT_PORT: AtomicU16 = AtomicU16::new(49152);
 
@@ -194,9 +198,12 @@ fn ticks_from_ms(ms: u64) -> u64 {
 
 // ---- boot ----
 
-/// Records the probed card's MAC: every outbound frame's source.
+/// Records the probed card's MAC and cuts the socket slab regions:
+/// both are permanent kernel state, claimed before any baseline.
 pub fn init(mac: Option<[u8; 6]>) {
     *OUR_MAC.lock() = mac.map(Mac);
+    *TCP_SOCKETS.lock() = SlabCache::new();
+    *UDP_SOCKETS.lock() = SlabCache::new();
 }
 
 // ---- the poll engine ----
@@ -527,12 +534,14 @@ fn handle_udp(src: Ipv4, datagram: &[u8]) {
         }
         return;
     }
-    let mut sockets = UDP_SOCKETS.lock();
-    for slot in sockets.iter_mut().flatten() {
-        if slot.local_port == dport {
-            slot.rx.push((src, Vec::from(payload)));
-            break;
-        }
+    let mut cache = UDP_SOCKETS.lock();
+    let Some(cache) = cache.as_mut() else {
+        return;
+    };
+    if let Some(slot) = cache.find_taken(&|sock: &UdpSock| sock.local_port == dport) {
+        cache.with(slot, |sock| {
+            sock.rx.push((src, Vec::from(payload)));
+        });
     }
 }
 
@@ -822,28 +831,31 @@ fn parse_tcp(seg: &[u8]) -> TcpSeg<'_> {
 /// Reserves a TCP socket slot: no connection yet, just the slot and
 /// its port, the `socket` half of the ABI. `tcp_connect` aims it.
 pub fn tcp_socket() -> Result<usize, NetError> {
-    let mut slots = TCP_SOCKETS.lock();
-    let Some(slot) = slots.iter_mut().position(|s| s.is_none()) else {
-        return Err(NetError::OutOfSockets);
+    let mut cache = TCP_SOCKETS.lock();
+    let Some(cache) = cache.as_mut() else {
+        return Err(NetError::NoCard);
     };
-    slots[slot] = Some(TcpSock {
-        state: TcpState::Closed,
-        local_port: alloc_port(),
-        remote: (Ipv4([0, 0, 0, 0]), 0),
-        snd_next: 0,
-        rcv_next: 0,
-        rx: Vec::new(),
-        eof: false,
-        unacked: None,
-        fin_seq: 0,
-    });
-    Ok(slot)
+    cache
+        .alloc(|| TcpSock {
+            state: TcpState::Closed,
+            local_port: alloc_port(),
+            remote: (Ipv4([0, 0, 0, 0]), 0),
+            snd_next: 0,
+            rcv_next: 0,
+            rx: Vec::new(),
+            eof: false,
+            unacked: None,
+            fin_seq: 0,
+        })
+        .ok_or(NetError::OutOfSockets)
 }
 
 /// Frees a reserved-but-never-connected slot, buffers and all.
 pub fn tcp_abandon(slot: usize) {
-    let mut slots = TCP_SOCKETS.lock();
-    let _ = slots[slot].take();
+    let mut cache = TCP_SOCKETS.lock();
+    if let Some(cache) = cache.as_mut() {
+        let _ = cache.free(slot);
+    }
 }
 
 /// Opens a connection from a reserved slot: SYN, wait for SYN-ACK,
@@ -857,39 +869,56 @@ pub fn tcp_connect(
 ) -> Result<usize, NetError> {
     let lease = LEASE.lock().as_ref().copied().ok_or(NetError::NoLease)?;
     let (local_port, isn) = {
-        let mut slots = TCP_SOCKETS.lock();
-        let Some(sock) = slots[slot].as_mut() else {
-            return Err(NetError::InvalidArgument);
+        let mut cache = TCP_SOCKETS.lock();
+        let Some(cache) = cache.as_mut() else {
+            return Err(NetError::NoCard);
         };
-        if sock.state != TcpState::Closed {
-            return Err(NetError::InvalidArgument);
-        }
-        let isn = (sched::ticks() as u32).wrapping_mul(1103515245) | 1;
-        sock.state = TcpState::SynSent;
-        sock.remote = (dst, dst_port);
-        sock.snd_next = isn.wrapping_add(1); // SYN consumes one sequence
-        (sock.local_port, isn)
+        let mut setup = Ok((0u16, 0u32));
+        cache.with(slot, |sock| {
+            if sock.state != TcpState::Closed {
+                setup = Err(NetError::InvalidArgument);
+                return;
+            }
+            let isn = (sched::ticks() as u32).wrapping_mul(1103515245) | 1;
+            sock.state = TcpState::SynSent;
+            sock.remote = (dst, dst_port);
+            sock.snd_next = isn.wrapping_add(1); // SYN consumes one sequence
+            setup = Ok((sock.local_port, isn));
+        });
+        setup?
     };
     let _ = send_tcp(lease.ip, dst, local_port, dst_port, isn, 0, FLAG_SYN, &[]);
     loop {
         sched::yield_now();
         poll();
-        let mut slots = TCP_SOCKETS.lock();
-        let Some(sock) = slots[slot].as_mut() else {
-            return Err(NetError::Refused);
-        };
-        match sock.state {
-            TcpState::Established => return Ok(slot),
-            TcpState::SynSent => {
-                if sched::ticks() >= deadline {
-                    let _ = slots[slot].take();
-                    return Err(NetError::TimedOut);
+        let mut verdict: Option<Result<usize, NetError>> = None;
+        let mut expired = false;
+        {
+            let mut cache = TCP_SOCKETS.lock();
+            let Some(cache) = cache.as_mut() else {
+                return Err(NetError::Refused);
+            };
+            cache.with(slot, |sock| match sock.state {
+                TcpState::Established => verdict = Some(Ok(slot)),
+                TcpState::SynSent => {
+                    if sched::ticks() >= deadline {
+                        expired = true;
+                    }
                 }
+                // Closed and FinSent cannot happen before Established.
+                TcpState::Closed | TcpState::FinSent => {
+                    verdict = Some(Err(NetError::InvalidArgument));
+                }
+            });
+            if expired {
+                let _ = cache.free(slot);
             }
-            // Closed and FinSent cannot happen before Established.
-            TcpState::Closed | TcpState::FinSent => {
-                return Err(NetError::InvalidArgument);
-            }
+        }
+        if let Some(v) = verdict {
+            return v;
+        }
+        if expired {
+            return Err(NetError::TimedOut);
         }
     }
 }
@@ -904,26 +933,32 @@ pub fn tcp_send(slot: usize, data: &[u8], deadline: u64) -> Result<usize, NetErr
         let chunk_end = (sent + TCP_MSS).min(data.len());
         let chunk = &data[sent..chunk_end];
         let (src, dst_ip, dst_port, local_port, sock_seq, sock_ack) = {
-            let mut slots = TCP_SOCKETS.lock();
-            let Some(sock) = slots[slot].as_mut() else {
+            let mut cache = TCP_SOCKETS.lock();
+            let Some(cache) = cache.as_mut() else {
                 return Err(NetError::Refused);
             };
-            if sock.state != TcpState::Established {
+            let mut snapshot = None;
+            cache.with(slot, |sock| {
+                if sock.state != TcpState::Established {
+                    return;
+                }
+                let seq = sock.snd_next;
+                sock.snd_next = seq.wrapping_add(chunk.len() as u32);
+                let copy = Vec::from(chunk);
+                sock.unacked = Some((seq, copy));
+                snapshot = Some((
+                    sock.remote.0,
+                    sock.remote.1,
+                    sock.local_port,
+                    seq,
+                    sock.rcv_next,
+                ));
+            });
+            let Some((dst_ip, dst_port, local_port, seq, rcv)) = snapshot else {
                 return Err(NetError::Refused);
-            }
+            };
             let lease = LEASE.lock().as_ref().copied().ok_or(NetError::NoLease)?;
-            let seq = sock.snd_next;
-            sock.snd_next = seq.wrapping_add(chunk.len() as u32);
-            let copy = Vec::from(chunk);
-            sock.unacked = Some((seq, copy));
-            (
-                lease.ip,
-                sock.remote.0,
-                sock.remote.1,
-                sock.local_port,
-                seq,
-                sock.rcv_next,
-            )
+            (lease.ip, dst_ip, dst_port, local_port, seq, rcv)
         };
         send_tcp(
             src,
@@ -936,22 +971,24 @@ pub fn tcp_send(slot: usize, data: &[u8], deadline: u64) -> Result<usize, NetErr
             chunk,
         )?;
         // Wait for the ack that covers the chunk.
-        let mut spins = 0u32;
         loop {
             sched::yield_now();
             poll();
-            let mut slots = TCP_SOCKETS.lock();
-            let Some(sock) = slots[slot].as_mut() else {
+            let mut cache = TCP_SOCKETS.lock();
+            let Some(cache) = cache.as_mut() else {
                 return Err(NetError::Refused);
             };
-            let _ = spins;
-            if sock.unacked.is_none() {
-                break;
-            }
-            spins += 1;
-            if sched::ticks() >= deadline {
-                klog!("[tcp] ack deadline hit");
+            let mut hit_deadline = false;
+            cache.with(slot, |sock| {
+                if sock.unacked.is_some() && sched::ticks() >= deadline {
+                    hit_deadline = true;
+                }
+            });
+            if hit_deadline {
                 return Err(NetError::TimedOut);
+            }
+            if cache.with(slot, |sock| sock.unacked.is_none()) == Some(true) {
+                break;
             }
         }
         sent = chunk_end;
@@ -965,18 +1002,23 @@ pub fn tcp_recv(slot: usize, buf: &mut [u8]) -> Result<usize, NetError> {
     loop {
         sched::yield_now();
         poll();
-        let mut slots = TCP_SOCKETS.lock();
-        let Some(sock) = slots[slot].as_mut() else {
+        let mut cache = TCP_SOCKETS.lock();
+        let Some(cache) = cache.as_mut() else {
             return Err(NetError::Refused);
         };
-        if !sock.rx.is_empty() {
-            let take = sock.rx.len().min(buf.len());
-            let drained: Vec<u8> = sock.rx.drain(..take).collect();
-            buf[..take].copy_from_slice(&drained);
-            return Ok(take);
-        }
-        if sock.eof {
-            return Ok(0);
+        let mut outcome = Err(NetError::Refused);
+        cache.with(slot, |sock| {
+            if !sock.rx.is_empty() {
+                let take = sock.rx.len().min(buf.len());
+                let drained: Vec<u8> = sock.rx.drain(..take).collect();
+                buf[..take].copy_from_slice(&drained);
+                outcome = Ok(take);
+            } else if sock.eof {
+                outcome = Ok(0);
+            }
+        });
+        if let Ok(got) = outcome {
+            return Ok(got);
         }
     }
 }
@@ -988,19 +1030,26 @@ pub fn tcp_recv(slot: usize, buf: &mut [u8]) -> Result<usize, NetError> {
 pub fn tcp_close(slot: usize) {
     let deadline = sched::ticks() + ticks_from_ms(2000);
     let (src, remote, sock_seq, sock_ack, local_port) = {
-        let mut slots = TCP_SOCKETS.lock();
-        let Some(sock) = slots[slot].as_mut() else {
+        let mut cache = TCP_SOCKETS.lock();
+        let Some(cache) = cache.as_mut() else {
             return;
         };
-        let Some(lease) = LEASE.lock().as_ref().copied() else {
-            let _ = slots[slot].take();
+        let mut snapshot = None;
+        cache.with(slot, |sock| {
+            let Some(lease) = LEASE.lock().as_ref().copied() else {
+                return;
+            };
+            let seq = sock.snd_next;
+            sock.fin_seq = seq;
+            sock.snd_next = seq.wrapping_add(1);
+            sock.state = TcpState::FinSent;
+            snapshot = Some((lease.ip, sock.remote, seq, sock.rcv_next, sock.local_port));
+        });
+        let Some(snapshot) = snapshot else {
+            let _ = cache.free(slot);
             return;
         };
-        let seq = sock.snd_next;
-        sock.fin_seq = seq;
-        sock.snd_next = seq.wrapping_add(1);
-        sock.state = TcpState::FinSent;
-        (lease.ip, sock.remote, seq, sock.rcv_next, sock.local_port)
+        snapshot
     };
     let _ = send_tcp(
         src,
@@ -1015,12 +1064,15 @@ pub fn tcp_close(slot: usize) {
     loop {
         sched::yield_now();
         poll();
-        let mut slots = TCP_SOCKETS.lock();
-        if slots[slot].is_none() {
+        let mut cache = TCP_SOCKETS.lock();
+        let Some(cache) = cache.as_mut() else {
+            return;
+        };
+        if !cache.taken(slot) {
             return; // the dispatch freed it: our FIN acked, its FIN too
         }
         if sched::ticks() >= deadline {
-            let _ = slots[slot].take(); // force-free: buffers and all
+            let _ = cache.free(slot); // force-free: buffers and all
             return;
         }
     }
@@ -1031,16 +1083,14 @@ pub fn tcp_close(slot: usize) {
 /// listener to reset.
 fn handle_tcp(src: Ipv4, seg: &[u8]) {
     let parsed = parse_tcp(seg);
-    let mut slots = TCP_SOCKETS.lock();
-    let position = slots.iter().position(|slot| {
-        slot.as_ref().is_some_and(|sock| {
-            sock.local_port == parsed.dport && sock.remote == (src, parsed.sport)
-        })
-    });
-    let Some(slot) = position else {
+    let mut cache = TCP_SOCKETS.lock();
+    let Some(cache) = cache.as_mut() else {
         return;
     };
-    let Some(sock) = slots[slot].as_mut() else {
+    let slot = cache.find_taken(&|sock: &TcpSock| {
+        sock.local_port == parsed.dport && sock.remote == (src, parsed.sport)
+    });
+    let Some(slot) = slot else {
         return;
     };
     let lease = LEASE.lock().as_ref().copied();
@@ -1048,25 +1098,18 @@ fn handle_tcp(src: Ipv4, seg: &[u8]) {
         return;
     };
     if parsed.flags & FLAG_RST != 0 {
-        let _ = slots[slot].take(); // the peer refused: buffers freed
+        let _ = cache.free(slot); // the peer refused: buffers freed
         return;
     }
-    match sock.state {
+    let mut action: Option<(u32, u32, u8)> = None; // seq, ack, flags
+    let mut free_slot = false;
+    cache.with(slot, |sock| match sock.state {
         TcpState::Closed => {}
         TcpState::SynSent => {
             if parsed.flags & (FLAG_SYN | FLAG_ACK) == FLAG_SYN | FLAG_ACK {
                 sock.rcv_next = parsed.seq.wrapping_add(1);
                 sock.state = TcpState::Established;
-                let _ = send_tcp(
-                    lease.ip,
-                    src,
-                    parsed.dport,
-                    parsed.sport,
-                    sock.snd_next,
-                    sock.rcv_next,
-                    FLAG_ACK,
-                    &[],
-                );
+                action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
             }
         }
         TcpState::Established => {
@@ -1085,45 +1128,25 @@ fn handle_tcp(src: Ipv4, seg: &[u8]) {
                 // the bounce-buffer tail, not the wire - appending it
                 // would feed the caller zeros.
                 if parsed.flags & FLAG_PSH == 0 {
-                    let _ = send_tcp(
-                        lease.ip,
-                        src,
-                        parsed.dport,
-                        parsed.sport,
-                        sock.snd_next,
-                        sock.rcv_next,
-                        FLAG_ACK,
-                        &[],
-                    );
-                    return;
+                    action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
+                } else {
+                    // The peer's retransmit may OVERLAP data we already
+                    // consumed: its buffer starts before our rcv_next.
+                    // The peer's bytes are the authority on this window -
+                    // overwrite whatever tail the buffer holds, append
+                    // the fresh part.
+                    let head = sock.rcv_next.wrapping_sub(parsed.seq) as usize;
+                    if head < parsed.payload.len() {
+                        let overlap = head.min(sock.rx.len());
+                        sock.rx[..overlap].copy_from_slice(&parsed.payload[..overlap]);
+                        let fresh = &parsed.payload[head..];
+                        sock.rx.extend_from_slice(fresh);
+                        sock.rcv_next = sock.rcv_next.wrapping_add(fresh.len() as u32);
+                    }
+                    // Fully stale (head >= len): drop silently - an ack
+                    // here only feeds the peer's retransmit loop.
+                    action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
                 }
-                // The peer's retransmit may OVERLAP data we already
-                // consumed: its buffer starts before our rcv_next. Cut
-                // the stale head off and append the fresh tail - the
-                // shape slirp's retransmits actually arrive in.
-                let head = sock.rcv_next.wrapping_sub(parsed.seq) as usize;
-                if head < parsed.payload.len() {
-                    // Overlapping retransmit: the peer's bytes are the
-                    // authority on this window - overwrite whatever
-                    // tail the buffer holds, append the fresh part.
-                    let overlap = head.min(sock.rx.len());
-                    sock.rx[..overlap].copy_from_slice(&parsed.payload[..overlap]);
-                    let fresh = &parsed.payload[head..];
-                    sock.rx.extend_from_slice(fresh);
-                    sock.rcv_next = sock.rcv_next.wrapping_add(fresh.len() as u32);
-                    let _ = send_tcp(
-                        lease.ip,
-                        src,
-                        parsed.dport,
-                        parsed.sport,
-                        sock.snd_next,
-                        sock.rcv_next,
-                        FLAG_ACK,
-                        &[],
-                    );
-                }
-                // Fully stale (head >= len): drop silently - an ack
-                // here only feeds the peer's retransmit loop.
             }
             // The FIN only counts once every byte before it is in -
             // an out-of-order FIN is ignored, the peer's retransmits
@@ -1134,16 +1157,7 @@ fn handle_tcp(src: Ipv4, seg: &[u8]) {
             {
                 sock.eof = true;
                 sock.rcv_next = sock.rcv_next.wrapping_add(1);
-                let _ = send_tcp(
-                    lease.ip,
-                    src,
-                    parsed.dport,
-                    parsed.sport,
-                    sock.snd_next,
-                    sock.rcv_next,
-                    FLAG_ACK,
-                    &[],
-                );
+                action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
             }
         }
         TcpState::FinSent => {
@@ -1155,21 +1169,28 @@ fn handle_tcp(src: Ipv4, seg: &[u8]) {
             if parsed.flags & FLAG_FIN != 0 {
                 sock.eof = true;
                 sock.rcv_next = sock.rcv_next.wrapping_add(1);
-                let _ = send_tcp(
-                    lease.ip,
-                    src,
-                    parsed.dport,
-                    parsed.sport,
-                    sock.snd_next,
-                    sock.rcv_next,
-                    FLAG_ACK,
-                    &[],
-                );
+                action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
             }
             if our_fin_acked && sock.eof {
-                let _ = slots[slot].take();
+                action = None;
+                free_slot = true;
             }
         }
+    });
+    if let Some((seq, ack, flags)) = action {
+        let _ = send_tcp(
+            lease.ip,
+            src,
+            parsed.dport,
+            parsed.sport,
+            seq,
+            ack,
+            flags,
+            &[],
+        );
+    }
+    if free_slot {
+        let _ = cache.free(slot);
     }
 }
 
@@ -1178,57 +1199,67 @@ fn handle_tcp(src: Ipv4, seg: &[u8]) {
 /// Opens a UDP socket slot. The port binds lazily: an unbound socket
 /// takes its ephemeral port at first send, the way Linux does.
 pub fn udp_socket() -> Result<usize, NetError> {
-    let mut slots = UDP_SOCKETS.lock();
-    let slot = slots.iter_mut().position(|s| s.is_none());
-    match slot {
-        Some(slot) => {
-            slots[slot] = Some(UdpSock {
-                local_port: 0,
-                remote: None,
-                rx: Vec::new(),
-            });
-            Ok(slot)
-        }
-        None => Err(NetError::OutOfSockets),
-    }
+    let mut cache = UDP_SOCKETS.lock();
+    let Some(cache) = cache.as_mut() else {
+        return Err(NetError::NoCard);
+    };
+    cache
+        .alloc(|| UdpSock {
+            local_port: 0,
+            remote: None,
+            rx: Vec::new(),
+        })
+        .ok_or(NetError::OutOfSockets)
 }
 
 /// Binds a UDP socket to a port.
 pub fn udp_bind(slot: usize, port: u16) -> Result<(), NetError> {
-    let mut slots = UDP_SOCKETS.lock();
-    let Some(sock) = slots[slot].as_mut() else {
+    let mut cache = UDP_SOCKETS.lock();
+    let Some(cache) = cache.as_mut() else {
         return Err(NetError::InvalidArgument);
     };
-    sock.local_port = port;
-    Ok(())
+    let mut outcome = Err(NetError::InvalidArgument);
+    cache.with(slot, |sock| {
+        sock.local_port = port;
+        outcome = Ok(());
+    });
+    outcome
 }
 
 /// Aims a UDP socket at a default remote, the `connect` of datagrams:
 /// later sends without an explicit destination go here.
 pub fn udp_connect(slot: usize, remote: Ipv4, port: u16) -> Result<(), NetError> {
-    let mut slots = UDP_SOCKETS.lock();
-    let Some(sock) = slots[slot].as_mut() else {
+    let mut cache = UDP_SOCKETS.lock();
+    let Some(cache) = cache.as_mut() else {
         return Err(NetError::InvalidArgument);
     };
-    sock.remote = Some((remote, port));
-    Ok(())
+    let mut outcome = Err(NetError::InvalidArgument);
+    cache.with(slot, |sock| {
+        sock.remote = Some((remote, port));
+        outcome = Ok(());
+    });
+    outcome
 }
 
 /// Sends one datagram: `dest` overrides the socket's default remote.
 pub fn udp_sendto(slot: usize, data: &[u8], dest: Option<(Ipv4, u16)>) -> Result<usize, NetError> {
     let lease = LEASE.lock().as_ref().copied().ok_or(NetError::NoLease)?;
     let (src_port, remote) = {
-        let mut slots = UDP_SOCKETS.lock();
-        let Some(sock) = slots[slot].as_mut() else {
+        let mut cache = UDP_SOCKETS.lock();
+        let Some(cache) = cache.as_mut() else {
             return Err(NetError::InvalidArgument);
         };
-        if sock.local_port == 0 {
-            sock.local_port = alloc_port();
-        }
-        if let Some(dest) = dest {
-            sock.remote = Some(dest);
-        }
-        (sock.local_port, sock.remote)
+        let mut snapshot = None;
+        cache.with(slot, |sock| {
+            if sock.local_port == 0 {
+                sock.local_port = alloc_port();
+            }
+            if let Some(dest) = dest {
+                sock.remote = Some(dest);
+            }
+            snapshot = Some((sock.local_port, sock.remote));
+        });
+        snapshot.ok_or(NetError::InvalidArgument)?
     };
     let (dst_ip, dst_port) = remote.ok_or(NetError::InvalidArgument)?;
     send_udp(lease.ip, dst_ip, src_port, dst_port, data)?;
@@ -1241,22 +1272,30 @@ pub fn udp_recvfrom(slot: usize, buf: &mut [u8]) -> Result<(usize, Option<Ipv4>)
     loop {
         sched::yield_now();
         poll();
-        let mut slots = UDP_SOCKETS.lock();
-        let Some(sock) = slots[slot].as_mut() else {
+        let mut cache = UDP_SOCKETS.lock();
+        let Some(cache) = cache.as_mut() else {
             return Err(NetError::Refused);
         };
-        if let Some((src, data)) = sock.rx.pop() {
-            let take = data.len().min(buf.len());
-            buf[..take].copy_from_slice(&data[..take]);
-            return Ok((take, Some(src)));
+        let mut outcome = Err(NetError::Refused);
+        cache.with(slot, |sock| {
+            if let Some((src, data)) = sock.rx.pop() {
+                let take = data.len().min(buf.len());
+                buf[..take].copy_from_slice(&data[..take]);
+                outcome = Ok((take, Some(src)));
+            }
+        });
+        if let Ok(pair) = outcome {
+            return Ok(pair);
         }
     }
 }
 
 /// Frees a UDP socket slot and its queue.
 pub fn udp_close(slot: usize) {
-    let mut slots = UDP_SOCKETS.lock();
-    let _ = slots[slot].take();
+    let mut cache = UDP_SOCKETS.lock();
+    if let Some(cache) = cache.as_mut() {
+        let _ = cache.free(slot);
+    }
 }
 
 // ---- host tests ----

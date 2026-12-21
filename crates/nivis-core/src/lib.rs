@@ -11,6 +11,10 @@
 #![cfg_attr(not(test), no_std)]
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// The mm ray serves the heap's own allocator and the slab ray over it;
+// both link `alloc` for its shape (Vec, GlobalAlloc contract).
+extern crate alloc;
+
 pub mod flake;
 pub mod frame;
 pub mod mm;

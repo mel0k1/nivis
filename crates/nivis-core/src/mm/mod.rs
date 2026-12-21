@@ -22,6 +22,7 @@ pub mod bump;
 pub mod heap;
 pub mod paging;
 pub mod region;
+pub mod slab;
 
 use crate::frame::PhysAddr;
 pub use bitmap::BitmapPfa;
