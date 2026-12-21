@@ -22,20 +22,20 @@ Framekernel inside, hybrid outside - the mix is called the flake architecture.
 - physical memory: bump → bitmap, own page tables, kernel heap behind `GlobalAlloc`
 - kernel threads and a preemptive round-robin scheduler (100 Hz tick from the PIT)
 - ring-3 processes: GDT/TSS, SYSCALL, an ELF64 loader, `fork` with a copied address space
-- in-kernel ramfs; boot files arrive from the ISO via Limine modules; a VFS layer with a mount table - ramfs is the first backend, ext2 is next
+- in-kernel ramfs; boot files arrive from the ISO via Limine modules; a VFS layer with a mount table: ramfs at the root, read-only ext2 on a real disk (ATA PIO LBA48: superblock, groups, inodes, directories, symlinks) - busybox reads and executes from ext2
 - Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`munmap`, `stat`/`lstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, plus uid/gid and signal stubs
 - static busybox runs in QEMU: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm` and other applets through a symlink farm
-- ktest: 35 checks in QEMU; CI runs fmt/clippy/tests/boot
+- ktest: 40 checks in QEMU; CI runs fmt/clippy/tests/boot
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run    # busybox shell in QEMU, exit: Ctrl-A, X
-make ktest  # 35 checks, exit code 33 or 35
+make ktest  # 40 checks, exit code 33 or 35
 ```
 
-Rust is required (pinned in rust-toolchain.toml); to boot - qemu-system-x86 and xorriso.
+Rust is required (pinned in rust-toolchain.toml); to boot - qemu-system-x86, xorriso and e2fsprogs.
 
 ## Flake architecture
 
@@ -57,7 +57,7 @@ crates/
 ├── nivis-abi/     # syscall numbers, errno and flags from the Linux ABI
 └── nivis-kernel/  # the kernel binary: boot, vfs, ramfs, processes, scheduler, syscalls, ktest
 boot/              # Limine menu configs
-scripts/           # get-limine.sh, get-busybox.sh, mkiso.sh
+scripts/           # get-limine.sh, get-busybox.sh, mkiso.sh, mkext2.sh
 docs/ARCHITECTURE.md
 ROADMAP.md         # phases and done criteria
 ```

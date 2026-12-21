@@ -1,6 +1,10 @@
 //! Nivis kernel entry point.
 //!
-//! Roadmap phase 4, part 1: boot through Limine, bring up the frame
+//! Roadmap phase 5, part 2: the boot also probes the primary IDE
+//! drive, the block device the ext2 backend (mounted by the ktest)
+//! reads through.
+//!
+//! Boot through Limine, bring up the frame
 //! console, take physical memory, then virtual memory - own page tables
 //! and a kernel heap - then raise threads and the preemptive tick, own
 //! the descriptor tables, arm the syscall instruction, and print the
@@ -19,6 +23,7 @@ macro_rules! klog {
 }
 
 mod banner;
+mod ext2;
 mod fault;
 mod klog;
 mod ktest;
@@ -46,7 +51,7 @@ use limine::{
 };
 use nivis_core::{
     VERSION,
-    frame::{ChannelMask, Screen, Serial, enable_sse, gdt, syscall},
+    frame::{ChannelMask, Screen, Serial, ata_drive, ata_probe, enable_sse, gdt, syscall},
 };
 
 // End of the kernel image in the virtual address space; the linker
@@ -151,6 +156,20 @@ extern "C" fn _start() -> ! {
     // buffer and the process registry's node.
     klog::console_init();
     proc::warm_up();
+
+    // The block device: the ext2 backend (phase 5, part 2) reads the
+    // primary IDE drive. Probed before any ktest baseline - the result
+    // is permanent kernel state, not a leak.
+    if ata_probe() {
+        let drive = ata_drive().expect("probed");
+        klog!(
+            "ata: primary master '{}' - {} sectors",
+            drive.model(),
+            drive.sectors
+        );
+    } else {
+        klog!("ata: no primary drive, ext2 unavailable");
+    }
 
     // The VFS: a fresh ramfs mounts at the root, then the boot files
     // Limine loaded as modules import under their ISO paths - the ISO

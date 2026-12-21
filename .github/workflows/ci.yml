@@ -56,7 +56,7 @@ jobs:
         run: cargo build --release --target x86_64-unknown-none
 
       - name: Install system packages
-        run: sudo apt-get update && sudo apt-get install -y xorriso qemu-system-x86
+        run: sudo apt-get update && sudo apt-get install -y xorriso qemu-system-x86 e2fsprogs
 
       - name: Build ISO images
         run: |
@@ -64,20 +64,26 @@ jobs:
           ./scripts/mkiso.sh release
           ./scripts/mkiso.sh release boot/limine-ktest.conf
 
+      - name: Build ext2 disk
+        run: ./scripts/mkext2.sh
+
       - name: Boot in QEMU (ktest)
-        # isa-debug-exit ends QEMU with an odd status: 33 green, 35 red.
+        # isa-debug-exit ends QEMU with an odd status: 40 green, 41 red.
         # The non-zero exit must be caught explicitly, bash -e is in effect.
         run: |
           qemu-system-x86_64 -M pc -m 1G \
             -cdrom build/nivis.iso \
+            -hda build/ext2.img \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
             -nographic -no-reboot > serial.log || status=$?
           cat serial.log
           test "${status:-1}" -eq 33
-          grep -q "ktest: 35/35 PASS" serial.log
+          grep -q "ktest: 40/40 PASS" serial.log
 
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
           name: nivis-iso
-          path: build/nivis.iso
+          path: |
+            build/nivis.iso
+            build/ext2.img

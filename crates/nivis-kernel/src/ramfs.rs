@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 
 use nivis_core::frame::sync::SpinLock;
 
-use crate::vfs::{FileSystem, FileType, VfsError, VfsNode};
+use crate::vfs::{FileSystem, FileType, VfsError, VfsNode, write_dirent};
 
 /// Node id of the root directory, fixed so boot always knows where "/" is.
 const ROOT_ID: u64 = 1;
@@ -301,9 +301,9 @@ impl Tree {
                 continue;
             };
             let d_type = match &node.kind {
-                Kind::Dir(_) => 4,      // DT_DIR
-                Kind::File(_) => 8,     // DT_REG
-                Kind::Symlink(_) => 10, // DT_LNK
+                Kind::Dir(_) => crate::vfs::DT_DIR,     // DT_DIR
+                Kind::File(_) => crate::vfs::DT_REG,    // DT_REG
+                Kind::Symlink(_) => crate::vfs::DT_LNK, // DT_LNK
             };
             let Some(step) = write_dirent(
                 &mut out[written..],
@@ -491,26 +491,10 @@ fn normalize(path: &str) -> Result<String, VfsError> {
     Ok(cleaned)
 }
 
-/// Writes one `linux_dirent64` record, `None` when `out` cannot hold it.
-fn write_dirent(out: &mut [u8], ino: u64, off: u64, d_type: u8, name: &str) -> Option<usize> {
-    let fixed = 19; // 8 ino + 8 off + 2 reclen + 1 type
-    let reclen = (fixed + name.len() + 1 + 7) & !7;
-    if reclen > out.len() {
-        return None;
-    }
-    out[..reclen].fill(0);
-    out[0..8].copy_from_slice(&ino.to_le_bytes());
-    out[8..16].copy_from_slice(&off.to_le_bytes());
-    out[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-    out[18] = d_type;
-    out[fixed..fixed + name.len()].copy_from_slice(name.as_bytes());
-    Some(reclen)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vfs::FileSystem;
+    use crate::vfs::dirent_type;
 
     /// One fresh backend per test: no global tree to fight over.
     fn fs() -> Arc<RamFs> {
@@ -583,6 +567,8 @@ mod tests {
 
     #[test]
     fn dirent_records_match_the_linux_layout() {
+        // The record writer lives in the VFS ray now; the ramfs still
+        // pins the layout contract from here.
         let mut buf = [0u8; 64];
         let used = write_dirent(&mut buf, 7, 2, 8, "sh").expect("fits");
         assert_eq!(used, 24); // 19 fixed + 2 name + 1 nul, padded to 8
@@ -593,6 +579,11 @@ mod tests {
         assert_eq!(buf[21], 0);
         let mut small = [0u8; 16];
         assert!(write_dirent(&mut small, 1, 1, 4, "sh").is_none());
+        // The ext2 on-disk type nibbles map onto the ABI types.
+        assert_eq!(dirent_type(1), crate::vfs::DT_REG);
+        assert_eq!(dirent_type(2), crate::vfs::DT_DIR);
+        assert_eq!(dirent_type(7), crate::vfs::DT_LNK);
+        assert_eq!(dirent_type(0), crate::vfs::DT_UNKNOWN);
     }
 
     #[test]

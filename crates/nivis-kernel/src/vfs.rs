@@ -47,6 +47,11 @@ pub enum VfsError {
     NotEmpty,
     /// Path syntax no backend accepts (`..`, empty components).
     BadPath,
+    /// The backend cannot serve the bytes: device trouble or an
+    /// on-disk shape it does not understand.
+    Io,
+    /// The backend refuses changes - ext2 rides read-only for now.
+    ReadOnly,
 }
 
 /// What a resolved node is - the three shapes every backend can carry.
@@ -211,6 +216,26 @@ pub fn join(cwd: &str, path: &str) -> String {
     canonical(&joined)
 }
 
+/// Directory entry types for `linux_dirent64` (`DT_*`): the on-disk
+/// ext2 values map through [`dirent_type`].
+pub const DT_UNKNOWN: u8 = 0;
+pub const DT_DIR: u8 = 4;
+pub const DT_REG: u8 = 8;
+pub const DT_LNK: u8 = 10;
+
+/// Maps an ext2 `file_type` nibble (from the `filetype` feature) onto
+/// the `DT_*` value the ABI record carries. Unknown shapes answer
+/// `DT_UNKNOWN`, which is legal for a readdir caller - `ls` stats the
+/// name when the type is unknown.
+pub(crate) fn dirent_type(ext2_type: u8) -> u8 {
+    match ext2_type {
+        1 => DT_REG,
+        2 => DT_DIR,
+        7 => DT_LNK,
+        _ => DT_UNKNOWN,
+    }
+}
+
 /// Canonical form: slash-split components without `.` or `..`, the
 /// root as the empty string. Idempotent.
 fn canonical(path: &str) -> String {
@@ -280,6 +305,30 @@ pub fn node_bytes(node: &dyn VfsNode) -> Option<Vec<u8>> {
     let got = node.read_at(0, &mut buf).ok()?;
     buf.truncate(got);
     Some(buf)
+}
+
+/// Writes one `linux_dirent64` record, `None` when `out` cannot hold it.
+/// Shared by every backend: the record layout is an ABI fact, not a
+/// per-filesystem choice.
+pub(crate) fn write_dirent(
+    out: &mut [u8],
+    ino: u64,
+    off: u64,
+    d_type: u8,
+    name: &str,
+) -> Option<usize> {
+    let fixed = 19; // 8 ino + 8 off + 2 reclen + 1 type
+    let reclen = (fixed + name.len() + 1 + 7) & !7;
+    if reclen > out.len() {
+        return None;
+    }
+    out[..reclen].fill(0);
+    out[0..8].copy_from_slice(&ino.to_le_bytes());
+    out[8..16].copy_from_slice(&off.to_le_bytes());
+    out[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+    out[18] = d_type;
+    out[fixed..fixed + name.len()].copy_from_slice(name.as_bytes());
+    Some(reclen)
 }
 
 /// Grows the mount table's `BTreeMap` once at boot, before any ktest

@@ -78,6 +78,8 @@ fn neg_vfs(err: VfsError) -> i64 {
         VfsError::AlreadyExists => AbiError::FileExists,
         VfsError::NotEmpty => AbiError::NotEmpty,
         VfsError::BadPath => AbiError::InvalidArgument,
+        VfsError::Io => AbiError::Io,
+        VfsError::ReadOnly => AbiError::ReadOnly,
     };
     neg(err)
 }

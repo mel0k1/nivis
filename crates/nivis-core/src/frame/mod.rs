@@ -17,6 +17,7 @@
 //! and the `syscall` entry (`syscall`).
 
 mod addr;
+mod ata;
 mod cpu;
 mod fbcon;
 mod font8x8;
@@ -31,6 +32,9 @@ pub mod sync;
 pub mod syscall;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
+pub use ata::{
+    drive as ata_drive, probe as ata_probe, read_sectors as ata_read_sectors, AtaError, DriveInfo,
+};
 pub use cpu::{
     cr3_read, cr3_write, disable_interrupts, disable_local_apic, enable_interrupts, enable_nxe,
     enable_sse, halt, halt_until_interrupt, invlpg, qemu_exit, read_msr, write_msr,

@@ -1,12 +1,13 @@
 //! In-kernel test runner: the ktest scaffold of roadmap phase 1, grown
 //! by the phase 2 checks - physical allocators, the heap and paging -
 //! by the phase 3 checks: kernel threads and the preemptive tick - and
-//! by phase 4, part 1: a real Linux-ABI ELF loaded into ring 3.
+//! by phase 4, part 1: a real Linux-ABI ELF loaded into ring 3 - and
+//! by phase 5, part 2: the ext2 disk behind the VFS mount table.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
 //! red over the serial journal and exits QEMU through the `isa-debug-exit`
-//! device, so CI gets a deterministic status: 33 green, 35 red.
+//! device, so CI gets a deterministic status: 40 green, 41 red.
 //!
 //! Allocator checks run against the live physical allocator and must
 //! leave it as they found it: every check that allocates hands the
@@ -29,7 +30,7 @@ use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_
 
 use crate::banner::BootInfo;
 use crate::vfs::{self, FileType};
-use crate::{klog, pmem, proc, ramfs, sched, user, vmem};
+use crate::{ext2, klog, pmem, proc, ramfs, sched, user, vmem};
 
 /// The first user program, built by the kernel crate's build step and
 /// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
@@ -38,7 +39,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 35] = [
+const CHECKS: [Check; 40] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -73,6 +74,11 @@ const CHECKS: [Check; 35] = [
     ("busybox-echo", check_busybox_echo),
     ("busybox-ls", check_busybox_ls),
     ("busybox-file-io", check_busybox_file_io),
+    ("ata-identify", check_ata_identify),
+    ("ext2-mount", check_ext2_mount),
+    ("ext2-readdir", check_ext2_readdir),
+    ("ext2-read-file", check_ext2_read_file),
+    ("busybox-ext2-root", check_busybox_ext2),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -664,21 +670,23 @@ fn check_user_elf_run(_info: &BootInfo) -> bool {
 /// The motd the ISO carries; the read check compares against it.
 const MOTD: &str = "nivis ramfs: phase 4 part 2\n";
 
-/// Raises `sh -c <script>` from the ramfs busybox and joins it.
+/// Raises `argv` from the ELF at `path` through the VFS and joins it.
 ///
 /// The registry entry is created before the task joins the rotation -
 /// the tick could schedule the child at once, and its first syscall
-/// would look up a fd table that must already exist.
-fn run_busybox(script: &str) -> Result<i32, ()> {
-    let bytes = vfs::read_file("/bin/busybox").ok_or(())?;
-    let argv = ["sh", "-c", script];
-    let image = user::load_elf_argv("sh", &bytes, &argv).map_err(|_| ())?;
+/// would look up a fd table that must already exist. The ELF bytes
+/// come from whichever backend owns `path`: the ramfs for the boot
+/// busybox, the ext2 mount for the disk-fed check.
+fn run_elf(path: &'static str, argv: &[&str]) -> Result<i32, ()> {
+    let bytes = vfs::read_file(path).ok_or(())?;
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let image = user::load_elf_argv(name, &bytes, argv).map_err(|_| ())?;
     let id = sched::reserve_task_id();
     proc::create(id, image.brk);
     sched::spawn_user_reserved(
         id,
         sched::UserTask {
-            name: "sh",
+            name,
             address_space: image.space,
             saved_rsp: image.saved_rsp,
             kernel_stack: image.kernel_stack,
@@ -687,6 +695,11 @@ fn run_busybox(script: &str) -> Result<i32, ()> {
     )
     .map_err(|_| ())?;
     sched::join(id).map_err(|_| ())
+}
+
+/// Raises `sh -c <script>` from the ramfs busybox and joins it.
+fn run_busybox(script: &str) -> Result<i32, ()> {
+    run_elf("/bin/busybox", &["sh", "-c", script])
 }
 
 /// The ramfs carries the boot files: busybox is big enough to be the
@@ -836,6 +849,94 @@ fn check_busybox_file_io(_info: &BootInfo) -> bool {
     let script = "echo nivis-fileio-marker > /tmp/probe.txt; cat /tmp/probe.txt";
     let ok = matches!(run_busybox(script), Ok(0)) && klog::console_contains("nivis-fileio-marker");
     vfs::unlink("/tmp/probe.txt").is_ok() && ok
+}
+
+// ---- phase 5, part 2: the ext2 disk behind the mount table ----
+
+/// The motd `mkext2.sh` writes into the ext2 image; the read check
+/// compares against it, the busybox cat check prints it.
+const EXT2_MOTD: &str = "nivis ext2: phase 5 part 2\n";
+
+/// The primary IDE drive answered the identify sequence at boot and
+/// reports a sane sector count for the fixture image.
+fn check_ata_identify(_info: &BootInfo) -> bool {
+    nivis_core::frame::ata_drive().is_some_and(|drive| drive.sectors > 0)
+}
+
+/// The ext2 superblock parses, the mount lands at `/mnt`, and the
+/// backend refuses to pretend it is writable.
+fn check_ext2_mount(_info: &BootInfo) -> bool {
+    let fs = match ext2::Ext2Fs::mount() {
+        Ok(fs) => fs,
+        Err(err) => {
+            klog!("[ktest] ext2 superblock refused: {err:?}");
+            return false;
+        }
+    };
+    if fs.block_size() < 512 || fs.total_blocks() == 0 || fs.total_inodes() == 0 {
+        klog!("[ktest] ext2 geometry looks wrong");
+        return false;
+    }
+    let mounted = vfs::mount("/mnt", fs).is_ok();
+    let etc = vfs::resolve("/mnt/etc").map(|node| node.kind());
+    let absent_err = vfs::resolve("/mnt/absent-from-image").is_err();
+    let ro_err = vfs::resolve_or_create("/mnt/probe-readonly").is_err();
+    mounted && etc.is_ok_and(|kind| kind == FileType::Dir) && absent_err && ro_err
+}
+
+/// Directory walking over the ext2 backend: the root lists its real
+/// children, `.` and `..` riding along the way a Linux readdir does.
+fn check_ext2_readdir(_info: &BootInfo) -> bool {
+    let Ok(dir) = vfs::resolve("/mnt") else {
+        return false;
+    };
+    if dir.kind() != FileType::Dir {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let Ok((written, cursor)) = dir.readdir(0, &mut buf) else {
+        return false;
+    };
+    let names = dirent_names(&buf[..written]);
+    names.contains(&".")
+        && names.contains(&"..")
+        && names.contains(&"bin")
+        && names.contains(&"lost+found")
+        && cursor == names.len() as u64
+}
+
+/// File reads over the ext2 block tree: the motd byte-exact through
+/// the VFS, and the megabyte-scale busybox binary identical to its
+/// ramfs twin - every direct, singly- and doubly-indirect block lands
+/// where the tree says it should.
+fn check_ext2_read_file(_info: &BootInfo) -> bool {
+    let Ok(node) = vfs::resolve("/mnt/etc/motd") else {
+        return false;
+    };
+    node.kind() == FileType::File
+        && node.size() == EXT2_MOTD.len() as u64
+        && vfs::read_file("/mnt/etc/motd").as_deref() == Some(EXT2_MOTD.as_bytes())
+        && vfs::read_file("/mnt/bin/busybox") == vfs::read_file("/bin/busybox")
+}
+
+/// busybox lives on the mounted ext2: `cat` reads a file across the
+/// mount boundary, `ls` walks the ext2 root through getdents64, and
+/// the binary itself is exec'd *from the disk* - the ELF loader feeds
+/// on ext2 bytes. Unmount afterwards: the closing no-leak check wants
+/// the boot state back.
+fn check_busybox_ext2(_info: &BootInfo) -> bool {
+    let cat =
+        matches!(run_busybox("cat /mnt/etc/motd"), Ok(0)) && klog::console_contains("nivis ext2");
+    let listing = matches!(run_busybox("ls /mnt"), Ok(0)) && klog::console_contains("lost+found");
+    let exec = matches!(
+        run_elf(
+            "/mnt/bin/busybox",
+            &["busybox", "echo", "nivis-ext2-marker"]
+        ),
+        Ok(0)
+    ) && klog::console_contains("nivis-ext2-marker");
+    let unmounted = vfs::unmount("/mnt").is_ok();
+    cat && listing && exec && unmounted
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

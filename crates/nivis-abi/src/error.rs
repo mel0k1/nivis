@@ -29,6 +29,10 @@ pub enum AbiError {
     InvalidArgument = 22,
     /// Directory not empty (ENOTEMPTY).
     NotEmpty = 39,
+    /// Input/output error (EIO).
+    Io = 5,
+    /// Read-only filesystem (EROFS).
+    ReadOnly = 30,
     /// Inappropriate ioctl for device (ENOTTY).
     NotATty = 25,
     /// Illegal seek (ESPIPE).
@@ -61,6 +65,8 @@ mod tests {
         assert_eq!(AbiError::NotADirectory.errno(), 20);
         assert_eq!(AbiError::InvalidArgument.errno(), 22);
         assert_eq!(AbiError::NotATty.errno(), 25);
+        assert_eq!(AbiError::Io.errno(), 5);
+        assert_eq!(AbiError::ReadOnly.errno(), 30);
         assert_eq!(AbiError::NotEmpty.errno(), 39);
         assert_eq!(AbiError::NotImplemented.errno(), 38);
     }
