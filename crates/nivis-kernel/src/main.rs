@@ -27,6 +27,7 @@ mod ext2;
 mod fault;
 mod klog;
 mod ktest;
+mod net;
 mod panic;
 mod pmem;
 mod proc;
@@ -54,7 +55,7 @@ use limine::{
 };
 use nivis_core::{
     VERSION,
-    frame::{ChannelMask, Screen, Serial, ata_drive, ata_probe, enable_sse, gdt, syscall},
+    frame::{ChannelMask, Screen, Serial, ata_drive, ata_probe, enable_sse, gdt, syscall, virtio},
 };
 
 // End of the kernel image in the virtual address space; the linker
@@ -173,6 +174,53 @@ extern "C" fn _start() -> ! {
     } else {
         klog!("ata: no primary drive, ext2 unavailable");
     }
+
+    // The virtio pair (phase 6): a real disk and a network card, both
+    // DMA-driven. Their rings and bounce buffers are frames claimed
+    // here, permanently, before any baseline the ktest compares.
+    nivis_core::frame::virtio_set_klog(|args| klog::print(*args));
+    let dma_base = pmem::alloc_contiguous(virtio::DMA_FRAMES as u64);
+    let probe = dma_base
+        .map(|base| {
+            let mut frames = [0u64; virtio::DMA_FRAMES];
+            for (index, slot) in frames.iter_mut().enumerate() {
+                // The allocator hands out frame numbers; the devices see
+                // byte addresses, so every DMA page translates here.
+                *slot = (base + index as u64) * nivis_core::mm::FRAME_SIZE;
+            }
+            virtio::init(&virtio::DmaFrames {
+                frames,
+                hhdm: info.hhdm_offset,
+            })
+        })
+        .unwrap_or(virtio::Probe {
+            blk: None,
+            net: None,
+        });
+    if let Some((bar, sectors)) = probe.blk {
+        klog!("virtio-blk: disk at {:#x}, {} sectors", bar, sectors);
+    }
+    if let Some((bar, mac)) = probe.net {
+        klog!(
+            "virtio-net: card at {:#x}, mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            bar,
+            mac[0],
+            mac[1],
+            mac[2],
+            mac[3],
+            mac[4],
+            mac[5]
+        );
+        // The net ray records the card: every outbound frame's source.
+        net::init(Some(mac));
+    } else {
+        net::init(None);
+    }
+
+    // The virtio DMA regions are permanent boot setup, the way the
+    // heap's frames and page tables are: the baseline the no-leak
+    // checks compare captures them.
+    pmem::refresh_baseline();
 
     // The VFS: a fresh ramfs mounts at the root, then the boot files
     // Limine loaded as modules import under their ISO paths - the ISO

@@ -292,3 +292,11 @@ pub fn refresh_baseline() {
         BASELINE_FREE.store(free, Ordering::Relaxed);
     }
 }
+
+/// Allocates a physically contiguous frame run for the DMA regions the
+/// virtio driver needs: rings and bounce buffers the devices write
+/// directly. Permanent kernel state, claimed at boot before any
+/// baseline - a `None` means the map is too fragmented to carry it.
+pub fn alloc_contiguous(count: u64) -> Option<u64> {
+    with_pmm(|bitmap, _, _| bitmap.alloc_contiguous(count)).and_then(|result| result.ok())
+}

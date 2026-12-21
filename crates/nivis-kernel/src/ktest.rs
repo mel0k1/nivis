@@ -6,7 +6,8 @@
 //! by phase 5, part 3: the dynamic pair, a PIE busybox and the musl
 //! ld.so it names, run straight off the disk - and by phase 5, part 4:
 //! procfs read through the real shell and signals delivered by default
-//! action, `kill` included.
+//! action, `kill` included - and by phase 6: the virtio pair, a DHCP
+//! lease, a ping and the busybox wget the network criterion asks for.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
@@ -29,12 +30,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use nivis_core::flake::{Placement, Ray};
-use nivis_core::frame::{Serial, VirtAddr, halt, phys_slice_mut, qemu_exit, virt_slice_mut};
+use nivis_core::frame::{
+    Serial, VirtAddr, ata_read_sectors, halt, phys_slice_mut, qemu_exit, virt_slice_mut,
+    virtio_blk_read, virtio_blk_sectors,
+};
 use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_frame};
 
 use crate::banner::BootInfo;
 use crate::vfs::{self, FileType};
-use crate::{ext2, klog, pmem, proc, ramfs, sched, user, vmem};
+use crate::{ext2, klog, net, pmem, proc, ramfs, sched, user, vmem};
 
 /// The first user program, built by the kernel crate's build step and
 /// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
@@ -43,7 +47,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 51] = [
+const CHECKS: [Check; 58] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -94,6 +98,13 @@ const CHECKS: [Check; 51] = [
     ("signal-kill-term", check_signal_kill_term),
     ("signal-kill-nine", check_signal_kill_nine),
     ("signal-segv-fault", check_signal_segv_fault),
+    ("virtio-blk-read", check_virtio_blk_read),
+    ("ext2-virtio-mount", check_ext2_virtio_mount),
+    ("ext2-virtio-read-file", check_ext2_virtio_read_file),
+    ("net-dhcp-lease", check_net_dhcp_lease),
+    ("net-arp-resolve", check_net_arp_resolve),
+    ("net-icmp-echo", check_net_icmp_echo),
+    ("net-busybox-wget", check_net_busybox_wget),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -1176,6 +1187,156 @@ fn check_signal_segv_fault(_info: &BootInfo) -> bool {
     // The boot task is the parent: wait4 sees the death the fault
     // path reported - signal 11, not a code, not a panic.
     matches!(sched::wait4(id as i64), Ok((_, _, 11)))
+}
+
+// ---- phase 6: virtio drivers and TCP/IP ----
+
+/// The served motd the host HTTP server hands the wget check; the
+/// fetched copy must come back byte-exact through the VFS.
+const WGET_BODY: &str = "nivis net: phase 6 wget\n";
+/// Where the wget check stages its fetch; unlinked afterwards so the
+/// closing heap check finds every byte home.
+const WGET_PATH: &str = "/tmp/fetched";
+
+/// The virtio disk reads like the IDE twin: the same image through a
+/// DMA card and a PIO drive must agree byte for byte.
+fn check_virtio_blk_read(_info: &BootInfo) -> bool {
+    let Some(sectors) = virtio_blk_sectors() else {
+        klog!("[ktest] virtio-blk not probed");
+        return false;
+    };
+    if sectors < 64 {
+        klog!(
+            "[ktest] virtio-blk capacity looks wrong: {} sectors",
+            sectors
+        );
+        return false;
+    }
+    // A burst from the middle of the image, past the metadata the
+    // mount checks already read: two devices, one truth.
+    let (lba, count) = (16u64, 8usize);
+    let mut via_virtio = vec![0u8; count * 512];
+    let mut via_ata = vec![0u8; count * 512];
+    if let Err(err) = virtio_blk_read(lba, count, &mut via_virtio) {
+        klog!("[ktest] virtio-blk read refused: {err:?}");
+        return false;
+    }
+    if ata_read_sectors(lba, count, &mut via_ata).is_err() {
+        klog!("[ktest] ata twin read refused");
+        return false;
+    }
+    via_virtio == via_ata
+}
+
+/// ext2 mounts from the virtio disk: the same parser over a DMA
+/// backend, geometry sane, the root's /etc a real directory.
+fn check_ext2_virtio_mount(_info: &BootInfo) -> bool {
+    let fs = match ext2::Ext2Fs::mount_backend(ext2::Backend::VirtioBlk) {
+        Ok(fs) => fs,
+        Err(err) => {
+            klog!("[ktest] ext2 on virtio refused: {err:?}");
+            return false;
+        }
+    };
+    let sane = fs.block_size() >= 512 && fs.total_blocks() > 0 && fs.total_inodes() > 0;
+    let mounted = vfs::mount("/mnt2", fs).is_ok();
+    let etc = vfs::resolve("/mnt2/etc")
+        .map(|node| node.kind())
+        .is_ok_and(|kind| kind == FileType::Dir);
+    let unmounted = vfs::unmount("/mnt2").is_ok();
+    sane && mounted && etc && unmounted
+}
+
+/// File reads over the virtio-backed ext2: the motd byte-exact and
+/// the whole busybox binary identical to its ramfs twin - the file
+/// inode path, block pointers and all, over DMA.
+fn check_ext2_virtio_read_file(_info: &BootInfo) -> bool {
+    let Ok(fs) = ext2::Ext2Fs::mount_backend(ext2::Backend::VirtioBlk) else {
+        return false;
+    };
+    if vfs::mount("/mnt2", fs).is_err() {
+        return false;
+    }
+    let motd = vfs::read_file("/mnt2/etc/motd").as_deref() == Some(EXT2_MOTD.as_bytes());
+    let binary = vfs::read_file("/mnt2/bin/busybox") == vfs::read_file("/bin/busybox");
+    let unmounted = vfs::unmount("/mnt2").is_ok();
+    motd && binary && unmounted
+}
+
+/// The kernel's own DHCP exchange against slirp: discover, offer,
+/// request, ack, and a lease in the class slirp hands out.
+fn check_net_dhcp_lease(_info: &BootInfo) -> bool {
+    if nivis_core::frame::virtio_net_mac().is_none() {
+        klog!("[ktest] virtio-net not probed");
+        return false;
+    }
+    let deadline = sched::ticks() + (15 * sched::TICK_HZ);
+    match net::dhcp_run(deadline) {
+        Ok(lease) => {
+            klog!("[ktest] lease: {}", lease.ip_str());
+            lease.ip.0[0] == 10 && lease.ip.0[1] == 0 && lease.ip.0[2] == 2
+        }
+        Err(err) => {
+            klog!("[ktest] dhcp refused: {err:?}");
+            false
+        }
+    }
+}
+
+/// ARP put the gateway in the cache: the lease implies routing, the
+/// gateway's MAC answers a request.
+fn check_net_arp_resolve(_info: &BootInfo) -> bool {
+    let deadline = sched::ticks() + (5 * sched::TICK_HZ);
+    let gateway = net::Ipv4([10, 0, 2, 2]);
+    match net::arp_resolve(gateway, deadline) {
+        Ok(mac) => mac.0 != [0xFF; 6] && mac.0 != [0u8; 6],
+        Err(err) => {
+            klog!("[ktest] arp refused: {err:?}");
+            false
+        }
+    }
+}
+
+/// ICMP echo to the gateway comes back: request, reply, checksums.
+fn check_net_icmp_echo(_info: &BootInfo) -> bool {
+    let deadline = sched::ticks() + (5 * sched::TICK_HZ);
+    match net::ping(net::Ipv4([10, 0, 2, 2]), deadline) {
+        Ok(()) => true,
+        Err(err) => {
+            klog!("[ktest] ping refused: {err:?}");
+            false
+        }
+    }
+}
+
+/// The criterion of the phase, userland half: busybox wget fetches a
+/// file from the host HTTP server over the real socket ABI - socket,
+/// connect, write, read, close - and the bytes land byte-exact.
+fn check_net_busybox_wget(_info: &BootInfo) -> bool {
+    let run = run_elf(
+        "/bin/busybox",
+        &[
+            "busybox",
+            "wget",
+            "-q",
+            "-O",
+            WGET_PATH,
+            "http://10.0.2.2:8360/motd",
+        ],
+    );
+    let fetched = match run {
+        Ok(0) => vfs::read_file(WGET_PATH),
+        Ok(code) => {
+            klog!("[ktest] wget exited {}", code);
+            None
+        }
+        Err(()) => {
+            klog!("[ktest] wget never ran");
+            None
+        }
+    };
+    let cleaned = vfs::unlink(WGET_PATH).is_ok();
+    fetched.as_deref() == Some(WGET_BODY.as_bytes()) && cleaned
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

@@ -33,6 +33,18 @@ pub enum AbiError {
     Io = 5,
     /// Read-only filesystem (EROFS).
     ReadOnly = 30,
+    /// Protocol not available (ENOPROTOOPT).
+    NoProtocolOption = 92,
+    /// Protocol not supported (EPROTONOSUPPORT).
+    ProtocolNotSupported = 93,
+    /// Address family not supported (EAFNOSUPPORT).
+    FamilyNotSupported = 97,
+    /// Transport endpoint not connected (ENOTCONN).
+    NotConnected = 107,
+    /// Connection timed out (ETIMEDOUT).
+    TimedOut = 110,
+    /// Connection refused (ECONNREFUSED).
+    ConnectionRefused = 111,
     /// Inappropriate ioctl for device (ENOTTY).
     NotATty = 25,
     /// Illegal seek (ESPIPE).

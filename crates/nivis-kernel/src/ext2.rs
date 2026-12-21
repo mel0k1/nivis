@@ -34,9 +34,20 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nivis_core::frame::{AtaError, ata_read_sectors};
+use nivis_core::frame::{AtaError, VirtioError, ata_read_sectors, virtio_blk_read};
 
 use crate::vfs::{DT_UNKNOWN, FileSystem, FileType, VfsError, VfsNode, dirent_type, write_dirent};
+
+/// Which disk the filesystem reads through: the primary IDE drive or
+/// the virtio card. Phase 6 gave ext2 a second backend - the same
+/// parser, a different DMA-based device underneath.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    /// The primary IDE drive, polled PIO.
+    Ata,
+    /// The probed virtio-blk disk, DMA through bounce frames.
+    VirtioBlk,
+}
 
 /// Inode number of the root directory; ext2 fixes it.
 const ROOT_INO: u64 = 2;
@@ -282,6 +293,8 @@ fn parse_dir_entries(data: &[u8], has_filetype: bool) -> Result<Vec<DirEntry>, V
 struct Ext2Core {
     superblock: Superblock,
     groups: Vec<GroupDesc>,
+    /// The disk this mount reads through.
+    backend: Backend,
 }
 
 impl Ext2Core {
@@ -308,7 +321,7 @@ impl Ext2Core {
         // Block numbers are filesystem-wide; the byte offset is block
         // times the block size, and the driver takes it from there.
         let size = self.superblock.block_size as u64;
-        read_bytes(block * size, self.superblock.block_size)
+        read_bytes(block * size, self.superblock.block_size, self.backend)
     }
 
     /// Resolves `path` (canonical, mount-relative) from the root.
@@ -432,20 +445,27 @@ impl Ext2Fs {
     /// the superblock and the group table, refuses anything the parser
     /// cannot read faithfully.
     pub fn mount() -> Result<Arc<Self>, VfsError> {
-        let sb = read_bytes(SUPER_OFFSET as u64, SUPER_SIZE)?;
+        Self::mount_backend(Backend::Ata)
+    }
+
+    /// Mounts from a chosen backend - the virtio disk the phase 6
+    /// checks read through, or the IDE drive the phase 5 mount keeps.
+    pub fn mount_backend(backend: Backend) -> Result<Arc<Self>, VfsError> {
+        let sb = read_bytes(SUPER_OFFSET as u64, SUPER_SIZE, backend)?;
         let superblock = Superblock::parse(&sb)?;
         // The group table follows the superblock, possibly spanning
         // several blocks; one read grabs it whole.
         let groups = superblock.group_count();
         let table_bytes = groups as usize * GD_SIZE;
         let table_start = (superblock.superblock_block() + 1) * superblock.block_size as u64;
-        let table = read_bytes(table_start, table_bytes)?;
+        let table = read_bytes(table_start, table_bytes, backend)?;
         let group_descs = (0..groups as usize)
             .map(|index| GroupDesc::parse(&table[index * GD_SIZE..]))
             .collect();
         let core = Ext2Core {
             superblock,
             groups: group_descs,
+            backend,
         };
         Ok(Arc::new(Self {
             core: Arc::new(core),
@@ -604,10 +624,11 @@ impl VfsNode for Ext2Node {
 }
 
 /// Reads `bytes` starting at device byte `offset` through the ATA
-/// driver, looping in bounded bursts. `offset` must land on a sector;
+/// Reads `bytes` starting at device byte `offset` through the chosen
+/// backend, looping in bounded bursts. `offset` must land on a sector;
 /// `bytes` need not - the tail comes from a whole-sector read and is
 /// trimmed on copy.
-fn read_bytes(offset: u64, bytes: usize) -> Result<Vec<u8>, VfsError> {
+fn read_bytes(offset: u64, bytes: usize, backend: Backend) -> Result<Vec<u8>, VfsError> {
     let mut out = vec![0u8; bytes];
     let mut done = 0usize;
     while done < bytes {
@@ -615,14 +636,25 @@ fn read_bytes(offset: u64, bytes: usize) -> Result<Vec<u8>, VfsError> {
         let sectors = remaining.div_ceil(SECTOR).clamp(1, MAX_BURST);
         let lba = offset / SECTOR as u64 + (done / SECTOR) as u64;
         let mut raw = vec![0u8; sectors * SECTOR];
-        match ata_read_sectors(lba, sectors, &mut raw) {
+        let result = match backend {
+            Backend::Ata => match ata_read_sectors(lba, sectors, &mut raw) {
+                Ok(()) => Ok(()),
+                Err(AtaError::NoDrive) => Err(VfsError::NotFound),
+                Err(_) => Err(VfsError::Io),
+            },
+            Backend::VirtioBlk => match virtio_blk_read(lba, sectors, &mut raw) {
+                Ok(()) => Ok(()),
+                Err(VirtioError::NoDevice) => Err(VfsError::NotFound),
+                Err(_) => Err(VfsError::Io),
+            },
+        };
+        match result {
             Ok(()) => {
                 let take = raw.len().min(remaining);
                 out[done..done + take].copy_from_slice(&raw[..take]);
                 done += take;
             }
-            Err(AtaError::NoDrive) => return Err(VfsError::NotFound),
-            Err(_) => return Err(VfsError::Io),
+            Err(err) => return Err(err),
         }
     }
     Ok(out)

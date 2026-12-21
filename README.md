@@ -25,17 +25,19 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - ramfs в памяти ядра, файлы приезжают с загрузочного ISO через модули Limine; VFS-слой с таблицей монтирования: ramfs корень, ext2 read-only на диске (ATA PIO LBA48: суперблок, группы, иноды, каталоги, симлинки) - busybox читает и исполняется с ext2
 - динамическая линковка: ET_DYN/PIE, загрузчик читает PT_INTERP, маппит ld.so через VFS рядом со стеком и отдаёт ему auxv (AT_BASE/AT_PHDR/AT_ENTRY/AT_EXECFN/AT_RANDOM); musl и динамический busybox (Alpine) работают с ext2-диска, libc за симлинком
 - Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`mprotect`/`munmap` (mmap - и file-backed), `stat`/`lstat`/`fstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, `kill`/`tgkill`/`rt_sigprocmask`
+- virtio: virtio-blk (PCI legacy, DMA, bounce-буферы) как второй диск - ext2 монтируется и с него; virtio-net + свой стек TCP/IP (Ethernet/ARP/IPv4/ICMP/UDP/DHCP, TCP-клиент)
+- socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` для AF_INET; ядро получает адрес по DHCP от slirp, busybox `wget` скачивает файл с HTTP-сервера хоста
 - procfs: `/proc` смонтирован в VFS, `ls /proc` читается, `/proc/self/cmdline` и `/proc/self/status` (Name/State/Pid/PPid) генерируются из реестра процессов
 - сигналы: доставка по default action - terminate-набор убивает процесс, `wait4` отдаёт номер сигнала; маска через `rt_sigprocmask` (SIGKILL/SIGSTOP неперехватываемы), SIGSEGV из page fault убивает процесс вместо паники ядра
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
-- ktest: 51 проверка в QEMU, CI гоняет fmt/clippy/тесты/загрузку
+- ktest: 58 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run    # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest  # 51 проверка, код выхода 33 или 35
+make ktest  # 58 проверок, код выхода 33 или 35
 ```
 
 Нужен Rust (версия пинется в rust-toolchain.toml), для запуска - qemu-system-x86, xorriso и e2fsprogs.

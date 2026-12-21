@@ -21,11 +21,15 @@ use nivis_core::frame::sync::SpinLock;
 
 use crate::vfs::VfsNode;
 
-/// Where a descriptor points: the console, or a VFS node handle.
+/// Where a descriptor points: the console, a VFS node handle, or a
+/// kernel net socket.
 #[derive(Clone)]
 pub enum Fd {
     /// The serial console, split read-only (fd 0) and write-only (1, 2).
     Console { readable: bool, writable: bool },
+    /// A kernel socket: `stream` picks TCP against the net ray's TCP
+    /// table, datagram picks UDP. The slot id is the registry index.
+    Socket { stream: bool, slot: usize },
     /// An opened file or directory behind the VFS ray, with its cursor.
     /// The handle keeps its backend alive even if the mount moves.
     File {

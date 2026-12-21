@@ -24,7 +24,6 @@ pub mod number {
     /// `readv`: the scatter read musl stdio and ld.so both send.
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
-    pub const GETUID: u64 = 24;
     pub const DUP2: u64 = 33;
     pub const FORK: u64 = 57;
     pub const UNAME: u64 = 63;
@@ -33,6 +32,9 @@ pub mod number {
     pub const CHDIR: u64 = 80;
     /// Who am I: the thread id the kernel handed out at spawn.
     pub const GETPID: u64 = 39;
+    /// x86-64 gives the identity calls their own numbers, not the
+    /// 32-bit 24.
+    pub const GETUID: u64 = 102;
     pub const GETGID: u64 = 104;
     pub const GETEUID: u64 = 107;
     pub const GETEGID: u64 = 108;
@@ -49,6 +51,38 @@ pub mod number {
     pub const SETUID: u64 = 105;
     /// `kill(pid, sig)`: the only signal entry point real shells send.
     pub const KILL: u64 = 62;
+    /// `poll`: musl's stdio and busybox's wget both wait on fds with
+    /// it; nivis answers "ready" for every fd it knows.
+    pub const POLL: u64 = 7;
+    /// `socket`: AF_INET stream and datagram endpoints.
+    pub const SOCKET: u64 = 41;
+    /// `connect`: the TCP client's front door.
+    pub const CONNECT: u64 = 42;
+    /// `recvfrom`: musl's `recv` sends it (flags, no source wanted).
+    pub const RECVFROM: u64 = 45;
+    /// `sendto`: musl's `send` sends it.
+    pub const SENDTO: u64 = 44;
+    /// `bind`: the datagram half needs it; the stream half passes.
+    pub const BIND: u64 = 49;
+    /// `setsockopt`: musl asks for timeouts; nivis accepts and
+    /// ignores - blocking reads are the only shape it has.
+    pub const SETSOCKOPT: u64 = 54;
+    /// `getsockopt`: musl reads `SO_ERROR` after a refused connect.
+    pub const GETSOCKOPT: u64 = 55;
+    /// `clock_gettime`: musl's timeout math and busybox's progress
+    /// both read the clock.
+    pub const CLOCK_GETTIME: u64 = 228;
+    /// `gettimeofday`: the older time call some applets still make.
+    pub const GETTIMEOFDAY: u64 = 96;
+    /// `setitimer`: busybox wget arms a request timeout with it; a
+    /// no-op timer satisfies the caller, reads still arrive.
+    pub const SETITIMER: u64 = 38;
+    /// `gettid`: the caller's own task id, the process id here.
+    pub const GETTID: u64 = 186;
+    /// `sendfile`: busybox' file copies (cat among them) stream
+    /// regular files through it. Socket sources land in the
+    /// destination file; everything else reads via `read`.
+    pub const SENDFILE: u64 = 40;
     pub const ARCH_PRCTL: u64 = 158;
     /// `tgkill`: musl's `raise()` and pthread kills send it; nivis
     /// processes are single-task, so it lands on the process itself.
@@ -60,6 +94,41 @@ pub mod number {
     pub const OPENAT: u64 = 257;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+}
+
+/// Address families and socket kinds of `socket`, Linux encoding.
+pub mod socket_ {
+    /// AF_INET: the only family nivis routes.
+    pub const AF_INET: u64 = 2;
+    /// SOCK_STREAM: a TCP connection.
+    pub const SOCK_STREAM: u64 = 1;
+    /// SOCK_DGRAM: a UDP endpoint.
+    pub const SOCK_DGRAM: u64 = 2;
+}
+
+/// `setsockopt`/`getsockopt` levels and names, Linux encoding.
+pub mod sockopt {
+    pub const SOL_SOCKET: u64 = 1;
+    pub const SO_ERROR: u64 = 4;
+    pub const SO_RCVTIMEO: u64 = 20;
+    pub const SO_SNDTIMEO: u64 = 21;
+}
+
+/// `poll` event bits, Linux encoding.
+pub mod poll_ {
+    pub const POLLIN: u16 = 0x1;
+    pub const POLLOUT: u16 = 0x4;
+    pub const POLLERR: u16 = 0x8;
+    pub const POLLNVAL: u16 = 0x20;
+}
+
+/// `sockaddr_in` as the ABI spells it: family, port (network order),
+/// address, padding. The kernel parses this shape off user memory.
+pub mod sockaddr_in {
+    pub const LEN: usize = 16;
+    pub const FAMILY_AT: usize = 0;
+    pub const PORT_AT: usize = 2;
+    pub const ADDR_AT: usize = 4;
 }
 
 /// `arch_prctl` request codes, Linux encoding.

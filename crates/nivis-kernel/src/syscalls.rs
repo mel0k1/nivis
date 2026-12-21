@@ -35,8 +35,11 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::net;
 use nivis_abi::error::AbiError;
-use nivis_abi::syscall::{arch, fcntl_cmd, number, open_flags, prot_flags};
+use nivis_abi::syscall::{
+    arch, fcntl_cmd, number, open_flags, poll_, prot_flags, sockaddr_in, socket_, sockopt,
+};
 use nivis_core::frame::Serial;
 use nivis_core::frame::VirtAddr;
 use nivis_core::frame::idt::TrapFrame;
@@ -104,7 +107,7 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
     // safe and why the heap demands it.
     unsafe { core::arch::asm!("sti", options(nostack)) };
 
-    frame.rax = match frame.rax {
+    let result: i64 = match frame.rax {
         number::READ => sys_read(frame),
         number::WRITE => sys_write(frame),
         number::OPEN => sys_open(frame),
@@ -140,13 +143,43 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::GETDENTS64 => sys_getdents64(frame),
         number::WAIT4 => sys_wait4(frame),
         number::SET_TID_ADDRESS => sched::current_id() as i64,
+        number::POLL => sys_poll(frame),
+        number::SOCKET => sys_socket(frame),
+        number::CONNECT => sys_connect(frame),
+        number::SENDTO => sys_sendto(frame),
+        number::RECVFROM => sys_recvfrom(frame),
+        number::BIND => sys_bind(frame),
+        number::SETSOCKOPT => 0, // timeouts accepted, blocking reads only
+        number::GETSOCKOPT => sys_getsockopt(frame),
+        number::CLOCK_GETTIME => sys_clock_gettime(frame),
+        number::GETTIMEOFDAY => sys_gettimeofday(frame),
+        // setitimer: accepted, never fires - blocking reads are the
+        // only shape this kernel has, so a timer has nothing to trip.
+        number::SETITIMER => 0,
+        number::GETTID => sched::current_id() as i64,
+        number::SENDFILE => sys_sendfile(frame),
         number::EXIT | number::EXIT_GROUP => {
+            // Socket state outlives the fd table's drop: the registry
+            // slot and its buffers must go home now, or the closing
+            // no-leak check finds them gone missing.
+            proc::with(sched::current_id(), |p| {
+                for slot in p.fds.iter_mut().flatten() {
+                    if let Fd::Socket { stream, slot: id } = slot {
+                        if *stream {
+                            net::tcp_close(*id);
+                        } else {
+                            net::udp_close(*id);
+                        }
+                    }
+                }
+            });
             // The code is an int in rdi; the exit path never returns on
             // this stack - the scheduler resumes someone else from here.
             sched::exit_from_syscall(core::ptr::from_ref(frame) as usize, frame.rdi as i32);
         }
         _ => neg(AbiError::NotImplemented),
-    } as u64;
+    };
+    frame.rax = result as u64;
 }
 
 /// `kill(pid, sig)`: the signal ray's front door. A positive pid names
@@ -263,6 +296,27 @@ fn sys_read(frame: &TrapFrame) -> i64 {
     let len = core::cmp::min(count as usize, TRANSFER_CAP);
     match fd_of(fd) {
         Some(Fd::Console { readable: true, .. }) => read_console(len, buf),
+        Some(Fd::Socket { stream, slot }) => {
+            // A TCP read blocks until data lands or the peer's FIN
+            // drained; a hung peer is the deadline's business, and a
+            // reset reads as EOF the way musl expects.
+            let mut stage = vec![0u8; len];
+            let outcome = if stream {
+                net::tcp_recv(slot, &mut stage)
+            } else {
+                net::udp_recvfrom(slot, &mut stage).map(|(got, _)| got)
+            };
+            let got = match outcome {
+                Ok(got) => got,
+                Err(net::NetError::Refused) => return 0,
+                Err(_) => return neg(AbiError::TimedOut),
+            };
+            let moved = user::copy_to_user(buf, &stage[..got]);
+            if moved != got {
+                return neg(AbiError::InvalidArgument);
+            }
+            got as i64
+        }
         Some(Fd::File { node, offset, .. }) => {
             if node.kind() == FileType::Dir {
                 return neg(AbiError::IsADirectory);
@@ -341,6 +395,23 @@ fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
             Serial::com1().write_bytes(bytes);
             klog::console_record(bytes);
             bytes.len() as i64
+        }
+        Some(Fd::Socket { stream, slot }) => {
+            // The TCP path sends in one syscall-sized piece; musl's
+            // stdio flushes small request strings, well under the MSS.
+            let deadline = sched::ticks() + (10 * sched::TICK_HZ);
+            let sent = if stream {
+                net::tcp_send(slot, bytes, deadline)
+            } else {
+                net::udp_sendto(slot, bytes, None)
+            };
+            match sent {
+                Ok(sent) => sent as i64,
+                Err(net::NetError::Refused) => neg(AbiError::ConnectionRefused),
+                Err(net::NetError::TimedOut) => neg(AbiError::TimedOut),
+                Err(net::NetError::NoLease) => neg(AbiError::NotConnected),
+                Err(_) => neg(AbiError::InvalidArgument),
+            }
         }
         Some(Fd::File {
             node,
@@ -561,10 +632,16 @@ fn sys_close(frame: &TrapFrame) -> i64 {
     if fd < 3 {
         return 0;
     }
-    proc::with(sched::current_id(), |p| {
-        fd < p.fds.len() && p.fds[fd].is_some()
-    })
-    .unwrap_or(false);
+    // A socket's kernel state (buffers, the registry slot) must go
+    // home before the descriptor disappears: the heap baseline the
+    // closing checks compare counts those bytes.
+    if let Some(Fd::Socket { stream, slot }) = fd_of(fd as u64) {
+        if stream {
+            net::tcp_close(slot);
+        } else {
+            net::udp_close(slot);
+        }
+    }
     let closed = proc::with(sched::current_id(), |p| {
         if fd < p.fds.len() && p.fds[fd].is_some() {
             p.fds[fd] = None;
@@ -1196,7 +1273,7 @@ fn sys_fstat(frame: &TrapFrame) -> i64 {
     let buf = frame.rsi;
     let st = match fd_of(frame.rdi) {
         Some(Fd::File { node, .. }) => fill_stat(node.as_ref()),
-        Some(Fd::Console { .. }) => {
+        Some(Fd::Console { .. }) | Some(Fd::Socket { .. }) => {
             let mut st = [0u8; 144];
             st[24..28].copy_from_slice(&0o020666u32.to_le_bytes()); // S_IFCHR | rw-rw-rw-
             st
@@ -1301,3 +1378,359 @@ fn user_argv(ptr: u64) -> Result<Vec<String>, AbiError> {
 
 /// Argument ceiling for one execve; a shell command never goes near it.
 const ARGV_CAP: usize = 32;
+
+// ---- phase 6: the socket half of the ABI ----
+
+/// Parses a `sockaddr_in` the user handed over: family, port in wire
+/// order, four address octets. Anything shorter or of another family
+/// is a refusal, the gate Linux applies too.
+fn parse_sockaddr(ptr: u64, len: u64) -> Result<(net::Ipv4, u16), AbiError> {
+    if len < sockaddr_in::LEN as u64 {
+        return Err(AbiError::InvalidArgument);
+    }
+    let mut raw = [0u8; sockaddr_in::LEN];
+    let got = user::copy_from_user(ptr, &mut raw);
+    if got != sockaddr_in::LEN {
+        return Err(AbiError::InvalidArgument);
+    }
+    let family = u16::from_le_bytes([raw[sockaddr_in::FAMILY_AT], raw[sockaddr_in::FAMILY_AT + 1]]);
+    if family as u64 != socket_::AF_INET {
+        return Err(AbiError::FamilyNotSupported);
+    }
+    let port = u16::from_be_bytes([raw[sockaddr_in::PORT_AT], raw[sockaddr_in::PORT_AT + 1]]);
+    let address = net::Ipv4([
+        raw[sockaddr_in::ADDR_AT],
+        raw[sockaddr_in::ADDR_AT + 1],
+        raw[sockaddr_in::ADDR_AT + 2],
+        raw[sockaddr_in::ADDR_AT + 3],
+    ]);
+    Ok((address, port))
+}
+
+/// The lowest free descriptor slot, the way `open` hands them out.
+fn alloc_fd_slot() -> Option<usize> {
+    proc::with(sched::current_id(), |p| {
+        (3..proc::MAX_FDS).find(|&slot| p.fds.get(slot).is_none_or(|entry| entry.is_none()))
+    })
+    .flatten()
+}
+
+/// `socket(domain, type, protocol)`: AF_INET stream and datagram
+/// endpoints over the net ray. Everything else answers the errno a
+/// Linux box without that family would.
+fn sys_socket(frame: &TrapFrame) -> i64 {
+    let (domain, kind, _protocol) = (frame.rdi, frame.rsi, frame.rdx);
+    if domain != socket_::AF_INET {
+        return neg(AbiError::FamilyNotSupported);
+    }
+    let shape = kind & 0xFF;
+    let opened = match shape {
+        socket_::SOCK_STREAM => net::tcp_socket(),
+        socket_::SOCK_DGRAM => net::udp_socket(),
+        _ => return neg(AbiError::ProtocolNotSupported),
+    };
+    match opened {
+        Ok(slot) => {
+            let Some(fd) = alloc_fd_slot() else {
+                if shape == socket_::SOCK_STREAM {
+                    net::tcp_abandon(slot);
+                } else {
+                    net::udp_close(slot);
+                }
+                return neg(AbiError::OutOfMemory); // EMFILE shape
+            };
+            insert_fd(
+                fd,
+                Fd::Socket {
+                    stream: shape == socket_::SOCK_STREAM,
+                    slot,
+                },
+            );
+            fd as i64
+        }
+        Err(net::NetError::OutOfSockets) => neg(AbiError::OutOfMemory),
+        Err(net::NetError::NoCard) => neg(AbiError::FamilyNotSupported),
+        Err(_) => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// `connect(fd, sockaddr, len)`: the TCP handshake runs to completion
+/// here - SYN out, SYN-ACK waited for, ACK back - inside the syscall,
+/// the way a blocking connect behaves. Datagrams only aim: the remote
+/// becomes the socket's default destination.
+fn sys_connect(frame: &TrapFrame) -> i64 {
+    let (fd, addr, len) = (frame.rdi, frame.rsi, frame.rdx);
+    let (address, port) = match parse_sockaddr(addr, len) {
+        Ok(pair) => pair,
+        Err(err) => return neg(err),
+    };
+    let Some(Fd::Socket { stream, slot }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    let deadline = sched::ticks() + (3 * sched::TICK_HZ);
+    let result = if stream {
+        net::tcp_connect(slot, address, port, deadline)
+    } else {
+        net::udp_connect(slot, address, port).map(|_| slot)
+    };
+    match result {
+        Ok(_) => 0,
+        Err(net::NetError::TimedOut) => neg(AbiError::TimedOut),
+        Err(net::NetError::Refused) => neg(AbiError::ConnectionRefused),
+        Err(net::NetError::NoLease) => neg(AbiError::NotConnected),
+        Err(_) => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// `sendto(fd, buf, len, flags, dest, destlen)`: the stream path sends
+/// on the established connection; the datagram path takes an optional
+/// destination that overrides the connected remote.
+fn sys_sendto(frame: &TrapFrame) -> i64 {
+    let (fd, buf, count, _flags, dest, destlen) = (
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    );
+    let len = count.min(TRANSFER_CAP as u64) as usize;
+    if len == 0 {
+        return 0;
+    }
+    let mut stage = [0u8; TRANSFER_CAP];
+    let copied = user::copy_from_user(buf, &mut stage[..len]);
+    if copied == 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let Some(Fd::Socket { stream, slot }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    let override_dest = if dest != 0 {
+        match parse_sockaddr(dest, destlen) {
+            Ok(pair) => Some(pair),
+            Err(err) => return neg(err),
+        }
+    } else {
+        None
+    };
+    let deadline = sched::ticks() + (10 * sched::TICK_HZ);
+    let sent = if stream {
+        net::tcp_send(slot, &stage[..copied], deadline)
+    } else {
+        net::udp_sendto(slot, &stage[..copied], override_dest)
+    };
+    match sent {
+        Ok(sent) => sent as i64,
+        Err(net::NetError::Refused) => neg(AbiError::ConnectionRefused),
+        Err(net::NetError::TimedOut) => neg(AbiError::TimedOut),
+        Err(net::NetError::NoLease) => neg(AbiError::NotConnected),
+        Err(_) => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// `recvfrom(fd, buf, len, flags, src, srclen)`: blocking reads; the
+/// source address is filled when the caller asked for it.
+fn sys_recvfrom(frame: &TrapFrame) -> i64 {
+    let (fd, buf, count, _flags, src, srclen) = (
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    );
+    let len = count.min(TRANSFER_CAP as u64) as usize;
+    if len == 0 {
+        return 0;
+    }
+    let Some(Fd::Socket { stream, slot }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    let mut stage = vec![0u8; len];
+    let outcome = if stream {
+        net::tcp_recv(slot, &mut stage).map(|got| (got, None))
+    } else {
+        net::udp_recvfrom(slot, &mut stage)
+    };
+    let (got, from) = match outcome {
+        Ok(pair) => pair,
+        Err(net::NetError::Refused) => return 0,
+        Err(_) => return neg(AbiError::TimedOut),
+    };
+    if src != 0
+        && let Some(address) = from
+    {
+        let mut out = [0u8; sockaddr_in::LEN];
+        out[0..2].copy_from_slice(&(socket_::AF_INET as u16).to_le_bytes());
+        out[4..8].copy_from_slice(&address.0);
+        let _ = user::copy_to_user(src, &out);
+        let _ = srclen;
+    }
+    let moved = user::copy_to_user(buf, &stage[..got]);
+    if moved != got {
+        return neg(AbiError::InvalidArgument);
+    }
+    got as i64
+}
+
+/// `bind(fd, sockaddr, len)`: the datagram half fixes its port; the
+/// stream half accepts - there is no listener to serve yet.
+fn sys_bind(frame: &TrapFrame) -> i64 {
+    let (fd, addr, len) = (frame.rdi, frame.rsi, frame.rdx);
+    let (_address, port) = match parse_sockaddr(addr, len) {
+        Ok(pair) => pair,
+        Err(err) => return neg(err),
+    };
+    let Some(Fd::Socket { stream, slot }) = fd_of(fd) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    if stream {
+        return 0;
+    }
+    match net::udp_bind(slot, port) {
+        Ok(()) => 0,
+        Err(_) => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// `getsockopt(fd, level, optname, optval, optlen)`: musl reads
+/// `SO_ERROR` after a failed connect; nivis always answers zero -
+/// errors already surfaced as errno on the call itself.
+fn sys_getsockopt(frame: &TrapFrame) -> i64 {
+    let (_fd, level, optname, optval, optlen) =
+        (frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
+    if level != sockopt::SOL_SOCKET {
+        return neg(AbiError::NoProtocolOption);
+    }
+    let bytes: &[u8] = match optname {
+        sockopt::SO_ERROR => &[0, 0, 0, 0],
+        sockopt::SO_RCVTIMEO | sockopt::SO_SNDTIMEO => &[0u8; 16],
+        _ => return neg(AbiError::NoProtocolOption),
+    };
+    let want = user::copy_from_user(optlen, &mut [0u8; 8][..]).min(bytes.len());
+    let moved = user::copy_to_user(optval, &bytes[..want]);
+    if moved != want {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// `poll(fds, nfds, timeout)`: every descriptor nivis knows answers
+/// ready - the console reads, files read, established sockets read
+/// and write. A real wait-on-many is not this phase's shape.
+fn sys_poll(frame: &TrapFrame) -> i64 {
+    let (fds, nfds, _timeout) = (frame.rdi, frame.rsi as usize, frame.rdx);
+    let count = nfds.min(64);
+    let mut ready = 0i64;
+    for index in 0..count {
+        let entry = fds + (index * 8) as u64;
+        let mut raw = [0u8; 8];
+        if user::copy_from_user(entry, &mut raw) != 8 {
+            return neg(AbiError::InvalidArgument);
+        }
+        let fd = i32::from_le_bytes(raw[0..4].try_into().expect("pollfd shape"));
+        let events = u16::from_le_bytes(raw[4..6].try_into().expect("pollfd shape"));
+        let mut revents = 0u16;
+        if fd >= 0 {
+            match fd_of(fd as u64) {
+                Some(Fd::Console { readable, writable }) => {
+                    if readable {
+                        revents |= poll_::POLLIN;
+                    }
+                    if writable {
+                        revents |= poll_::POLLOUT;
+                    }
+                }
+                Some(Fd::Socket { .. }) => {
+                    revents |= poll_::POLLIN | poll_::POLLOUT;
+                }
+                Some(Fd::File { .. }) => {
+                    revents |= poll_::POLLIN;
+                }
+                None => revents = poll_::POLLNVAL,
+            }
+            revents &= events | poll_::POLLERR | poll_::POLLNVAL;
+            if revents != 0 {
+                ready += 1;
+            }
+            raw[6..8].copy_from_slice(&revents.to_le_bytes());
+            let _ = user::copy_to_user(entry, &raw);
+        }
+    }
+    ready
+}
+
+// ---- time: tick-derived clocks, the shape the ABI asks for ----
+
+/// `clock_gettime(clock, timespec)`: monotonic and realtime both read
+/// the tick counter; a timespec is `{tv_sec i64, tv_nsec i64}`.
+fn sys_clock_gettime(frame: &TrapFrame) -> i64 {
+    let (clock, out) = (frame.rdi, frame.rsi);
+    if !(0..=7).contains(&clock) {
+        return neg(AbiError::InvalidArgument);
+    }
+    let ticks = sched::ticks();
+    let seconds = ticks / sched::TICK_HZ;
+    let nanos = (ticks % sched::TICK_HZ) * (1_000_000_000 / sched::TICK_HZ);
+    let _ = user::copy_to_user(out, &seconds.to_le_bytes());
+    let _ = user::copy_to_user(out + 8, &nanos.to_le_bytes());
+    0
+}
+
+/// `gettimeofday(tv, tz)`: the same tick clock, in the timeval shape.
+fn sys_gettimeofday(frame: &TrapFrame) -> i64 {
+    let out = frame.rdi;
+    if out == 0 {
+        return 0;
+    }
+    let ticks = sched::ticks();
+    let _ = user::copy_to_user(out, &(ticks / sched::TICK_HZ).to_le_bytes());
+    let _ = user::copy_to_user(out + 8, &((ticks % sched::TICK_HZ) * 10_000).to_le_bytes());
+    0
+}
+
+/// `sendfile(out_fd, in_fd, offset, count)`: busybox copies streams
+/// through it - the wget body ride from a socket into a file, and the
+/// regular-file copies its `cat` shapes. Socket and file sources both
+/// land in the destination file; anything else keeps the ENOSYS
+/// fallback that makes the caller drop to plain read/write.
+fn sys_sendfile(frame: &TrapFrame) -> i64 {
+    let (out_fd, in_fd, offset, count) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
+    let len = count.min(TRANSFER_CAP as u64) as usize;
+    if len == 0 {
+        return 0;
+    }
+    let mut stage = vec![0u8; len];
+    let got = match fd_of(in_fd) {
+        Some(Fd::Socket { stream, slot }) => {
+            let outcome = if stream {
+                net::tcp_recv(slot, &mut stage)
+            } else {
+                net::udp_recvfrom(slot, &mut stage).map(|(got, _)| got)
+            };
+            match outcome {
+                Ok(got) => got,
+                Err(net::NetError::Refused) => return 0,
+                Err(_) => return neg(AbiError::TimedOut),
+            }
+        }
+        Some(Fd::File {
+            node, offset: at, ..
+        }) => {
+            // A file source: read at the caller's cursor, the shape
+            // busybox's copy loop uses for regular files.
+            match node.read_at(at, &mut stage) {
+                Ok(got) => got,
+                Err(_) => return neg(AbiError::Io),
+            }
+        }
+        _ => return neg(AbiError::BadFileDescriptor),
+    };
+    if got == 0 {
+        return 0;
+    }
+    let _ = offset; // NULL in the busybox shape: cursor semantics
+    let Some(Fd::File {
+        node, offset: at, ..
+    }) = fd_of(out_fd)
+    else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    let moved = match node.write_at(at, &stage[..got]) {
+        Ok(moved) => moved,
+        Err(_) => return neg(AbiError::Io),
+    };
+    advance_cursor(out_fd, moved as u64);
+    moved as i64
+}

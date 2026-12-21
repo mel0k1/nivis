@@ -30,6 +30,7 @@ mod port;
 mod serial;
 pub mod sync;
 pub mod syscall;
+pub mod virtio;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
 pub use ata::{
@@ -42,6 +43,11 @@ pub use cpu::{
 pub use fbcon::{ChannelMask, Screen};
 pub use phys::{phys_slice, phys_slice_mut, virt_slice_mut};
 pub use serial::Serial;
+pub use virtio::{
+    blk_read as virtio_blk_read, blk_sectors as virtio_blk_sectors, init as virtio_init,
+    net_mac as virtio_net_mac, net_recv as virtio_net_recv, net_send as virtio_net_send,
+    set_klog as virtio_set_klog, DmaFrames as VirtioDma, VirtioError,
+};
 
 /// Result type for calls that cross the frame boundary.
 pub type FrameResult<T> = Result<T, FrameError>;

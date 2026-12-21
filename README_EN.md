@@ -25,17 +25,19 @@ Framekernel inside, hybrid outside - the mix is called the flake architecture.
 - in-kernel ramfs; boot files arrive from the ISO via Limine modules; a VFS layer with a mount table: ramfs at the root, read-only ext2 on a real disk (ATA PIO LBA48: superblock, groups, inodes, directories, symlinks) - busybox reads and executes from ext2
 - dynamic linking: ET_DYN/PIE, the loader reads PT_INTERP, maps ld.so through the VFS next to the stack and hands it the auxv (AT_BASE/AT_PHDR/AT_ENTRY/AT_EXECFN/AT_RANDOM); musl and a dynamic busybox (Alpine) run off the ext2 disk, libc behind a symlink
 - Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`mprotect`/`munmap` (mmap is file-backed too), `stat`/`lstat`/`fstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, `kill`/`tgkill`/`rt_sigprocmask`
+- virtio: virtio-blk (PCI legacy, DMA, bounce buffers) as a second disk - ext2 mounts from it too; virtio-net plus a hand-rolled TCP/IP stack (Ethernet/ARP/IPv4/ICMP/UDP/DHCP, a TCP client)
+- socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` for AF_INET; the kernel leases an address over DHCP from slirp, busybox `wget` fetches a file from a host HTTP server
 - procfs: `/proc` mounted in the VFS, `ls /proc` reads it, `/proc/self/cmdline` and `/proc/self/status` (Name/State/Pid/PPid) render from the process registry
 - signals: delivery by default action - the terminate set kills the process and `wait4` reports the signal number; the mask lives behind `rt_sigprocmask` (SIGKILL/SIGSTOP unblockable), a SIGSEGV from a page fault kills the process instead of panicking the kernel
 - static busybox runs in QEMU: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` and other applets through a symlink farm; the dynamic busybox survives the whole musl startup: ld.so brings up libc, the applet prints its greeting, `kill` from the shell terminates a process (wait reports 128+signal)
-- ktest: 51 checks in QEMU; CI runs fmt/clippy/tests/boot
+- ktest: 58 checks in QEMU; CI runs fmt/clippy/tests/boot
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run    # busybox shell in QEMU, exit: Ctrl-A, X
-make ktest  # 51 checks, exit code 33 or 35
+make ktest  # 58 checks, exit code 33 or 35
 ```
 
 Rust is required (pinned in rust-toolchain.toml); to boot - qemu-system-x86, xorriso and e2fsprogs.

@@ -41,7 +41,7 @@ use crate::vmem;
 
 /// Timer rate: a hundred quanta a second, a 10 ms slice. Fast enough to
 /// interleave the ktest threads, slow enough to stay cheap under TCG.
-const TICK_HZ: u64 = 100;
+pub const TICK_HZ: u64 = 100;
 
 /// Quanta a thread keeps the CPU before the tick rotates it out.
 const QUANTUM_TICKS: u32 = 1;

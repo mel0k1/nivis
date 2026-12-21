@@ -18,10 +18,7 @@ run: iso
 	$(QEMU) $(QEMU_FLAGS) -cdrom build/nivis.iso -nographic
 
 ktest: iso ext2
-	./scripts/mkiso.sh release boot/limine-ktest.conf
-	$(QEMU) $(QEMU_FLAGS) -cdrom build/nivis.iso -hda build/ext2.img \
-		-device isa-debug-exit,iobase=0xf4,iosize=0x04 \
-		-nographic -no-reboot
+	./scripts/run-ktest.sh
 
 clean:
 	cargo clean
