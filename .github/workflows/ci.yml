@@ -73,3 +73,4 @@ jobs:
           path: |
             build/nivis.iso
             build/ext2.img
+            build/ktest-screen.ppm
