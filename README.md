@@ -58,7 +58,7 @@ make ktest  # 58 проверок, код выхода 33 или 35
      └──────┘            └──────────────────┘          └──────────┘
 ```
 
-Подробнее: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Терминология framekernel -
+Подробнее: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), покрытие ABI - [docs/abi.md](docs/abi.md). Терминология framekernel -
 заслуга проекта [Asterinas](https://github.com/asterinas/asterinas); код не пересекается,
 лицензия у них MPL-2.0, у нас MIT.
 
