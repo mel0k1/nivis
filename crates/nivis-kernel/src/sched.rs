@@ -112,6 +112,10 @@ struct Task {
     kernel_rsp: usize,
     /// What `exit` handed back, meaningful once the state is Done.
     exit_code: i32,
+    /// The signal that killed the task, zero for a clean `exit` - the
+    /// wait4 status word needs the difference, and an exit code of 15
+    /// must never masquerade as a SIGTERM death.
+    exit_sig: u8,
     /// The task that spawned this one; zero for boot and kernel threads.
     /// `wait4` walks this relation, so the registry keeps it primitive.
     parent: u64,
@@ -266,6 +270,7 @@ pub fn init() {
         address_space: kernel_space,
         kernel_rsp: rsp as usize,
         exit_code: 0,
+        exit_sig: 0,
         parent: 0,
         waited: false,
         fs_base: 0,
@@ -326,7 +331,15 @@ impl Scheduler {
         // A tick from ring 3 landed on the shared interrupt stack; the
         // frame moves to the thread's own stack before it can be parked.
         let frame_addr = idt::parked_frame_at(frame, current.kernel_rsp);
-        current.state = State::Ready;
+        // The interrupted thread parks as Ready - unless it already
+        // died: the exit and fault tails mark the current task Done
+        // and then wait on its own stack for exactly this tick to hand
+        // the CPU over. Resurrecting a Done task here would spin the
+        // machine forever - a dead thread back in rotation, a parent
+        // that can never reap it.
+        if current.state != State::Done {
+            current.state = State::Ready;
+        }
         current.saved_rsp = Some(frame_addr);
         current.quanta += 1;
         self.switch_to(next)
@@ -499,6 +512,7 @@ pub fn spawn(name: &'static str, entry: Entry, arg: u64) -> Result<u64, SchedErr
             address_space: vmem::kernel_pml4().expect("threads live on the kernel's tables"),
             kernel_rsp: top,
             exit_code: 0,
+            exit_sig: 0,
             parent: 0,
             waited: false,
             fs_base: 0,
@@ -544,6 +558,7 @@ pub fn spawn_user_reserved(id: u64, user: UserTask, parent: u64) -> Result<u64, 
             address_space: user.address_space,
             kernel_rsp,
             exit_code: 0,
+            exit_sig: 0,
             parent,
             waited: false,
             fs_base: 0,
@@ -583,6 +598,7 @@ pub fn spawn_forked_reserved(
             address_space,
             kernel_rsp,
             exit_code: 0,
+            exit_sig: 0,
             parent,
             waited: false,
             fs_base,
@@ -603,21 +619,75 @@ pub fn reserve_task_id() -> u64 {
 /// on the exiting task's stack - its stub, frame and all, is abandoned
 /// until the sweep frees the stack it lives on.
 pub fn exit_from_syscall(frame_addr: usize, code: i32) -> ! {
+    finish_exit(frame_addr, code, 0)
+}
+
+/// Ends the task a delivered signal killed, with its own frame at
+/// hand: the self-kill tail of `kill` and of an unmask that delivers a
+/// parked terminate signal. The status travels as the signal number,
+/// the exit code stays zero - `wait4` decodes the difference.
+pub fn exit_from_signal(frame_addr: usize, sig: u8) -> ! {
+    finish_exit(frame_addr, 0, sig)
+}
+
+/// The one exit tail both syscall flavors share: mark Done with the
+/// status, hand the CPU to the next thread and resume it. Never
+/// returns on the exiting task's stack - its stub, frame and all, is
+/// abandoned until the sweep frees the stack it lives on.
+///
+/// When every other thread sleeps, there is nothing to resume: the
+/// dying task stays Done and waits on its own stack with interrupts
+/// on. The next tick wakes a sleeper, parks this abandoned frame and
+/// hands the CPU over - the rotation skips Done tasks, and whoever
+/// runs next sweeps this stack away. A task context never reaches the
+/// drop of its own stack, which is exactly why the loop must not
+/// sweep and must not stand on anything the allocator could take.
+fn finish_exit(frame_addr: usize, code: i32, sig: u8) -> ! {
     let next = {
         let mut s = SCHED.lock_irq();
-        let next = s
-            .pick_next()
-            .expect("sched: the last thread exited with nothing left to run");
+        let next = s.pick_next();
         let current_index = s.current;
         let current = &mut s.tasks[current_index];
         current.state = State::Done;
         current.exit_code = code;
+        current.exit_sig = sig;
         current.saved_rsp = Some(frame_addr);
         current.quanta += 1;
-        s.switch_to(next)
+        next.map(|next| s.switch_to(next))
     };
-    // switch_to above guarantees a parked frame for the chosen thread.
-    unsafe { nivis_resume(next.expect("a chosen thread always has a parked frame")) }
+    if let Some(rsp) = next {
+        // switch_to above guarantees a parked frame for the chosen
+        // thread.
+        unsafe { nivis_resume(rsp.expect("a chosen thread always has a parked frame")) }
+    }
+    // Everyone else sleeps. Wait for the tick that will wake one -
+    // interrupts on, CPU halted between lines.
+    enable_interrupts();
+    loop {
+        halt_until_interrupt();
+    }
+}
+
+/// Ends the task that took a fatal fault: the signal-death twin of
+/// [`exit_from_syscall`], with the status carried as a signal number.
+///
+/// The fault handler may have caught the task in ring 3, where its
+/// frame sits on the shared interrupt stack - [`parked_frame_at`]
+/// relocates it onto the task's own kernel stack first, exactly the
+/// move a preempting tick makes. Never returns on the faulting task's
+/// stack; the sweep frees what it left behind.
+///
+/// # Safety contract
+///
+/// `frame` must be the frame the fault stub pushed - the caller owns
+/// the diagnosis and has decided the death; this only executes it.
+pub fn exit_from_fault(frame: &TrapFrame, sig: u8) -> ! {
+    let frame_addr = {
+        let s = SCHED.lock_irq();
+        let current = &s.tasks[s.current];
+        idt::parked_frame_at(frame, current.kernel_rsp)
+    };
+    finish_exit(frame_addr, 0, sig)
 }
 
 /// Blocks the caller until the thread `id` reports Done.
@@ -656,8 +726,11 @@ pub fn join(id: u64) -> Result<i32, SchedError> {
 /// once, tracked by the `waited` flag; children nobody waits for are
 /// still swept by the next sweep from any task.
 ///
-/// `Err(NoSuchTask)` maps to ECHILD, the only error a shell cares about.
-pub fn wait4(pid: i64) -> Result<(u64, i32), SchedError> {
+/// The status comes back as `(exit_code, exit_sig)`: a nonzero signal
+/// means the child died by that signal, `exit_code` is its own `exit`
+/// otherwise. `Err(NoSuchTask)` maps to ECHILD, the only error a shell
+/// cares about.
+pub fn wait4(pid: i64) -> Result<(u64, i32, u8), SchedError> {
     loop {
         let mut reaped = None;
         let mut alive = false;
@@ -670,7 +743,7 @@ pub fn wait4(pid: i64) -> Result<(u64, i32), SchedError> {
                     continue;
                 }
                 if task.state == State::Done && !task.waited {
-                    reaped = Some((task.id, task.exit_code));
+                    reaped = Some((task.id, task.exit_code, task.exit_sig));
                     task.waited = true;
                     break;
                 }
@@ -679,14 +752,14 @@ pub fn wait4(pid: i64) -> Result<(u64, i32), SchedError> {
                 }
             }
         }
-        if let Some((id, code)) = reaped {
+        if let Some((id, code, sig)) = reaped {
             // Sweep outside the lock: freeing rides the preemptible
             // allocator locks, like every other task-context drop.
             release_dead({
                 let mut s = SCHED.lock_irq();
                 s.take_dead_remains()
             });
-            return Ok((id, code));
+            return Ok((id, code, sig));
         }
         if !alive {
             return Err(SchedError::NoSuchTask);
@@ -772,6 +845,54 @@ pub fn current_parent() -> u64 {
 pub fn current_name() -> &'static str {
     let s = SCHED.lock_irq();
     s.tasks[s.current].name
+}
+
+/// Kills the task `id` with a signal: marks it Done with the signal
+/// status so the rotation skips it and the next sweep frees its
+/// remains - stacks, address space, process registry entry. The victim
+/// keeps whatever exit code it had; the status travels in `exit_sig`.
+///
+/// The caller runs in another task's context and must never pass the
+/// current id - the current task cannot mark itself Done and keep
+/// running; the kill syscall routes self-terminations through
+/// [`exit_from_syscall`] instead. Returns false when no such task.
+pub fn terminate(id: u64, sig: u8) -> bool {
+    let mut s = SCHED.lock_irq();
+    // The current task cannot mark itself Done and keep running; the
+    // kill paths route self-terminations through the exit tail instead.
+    if s.tasks[s.current].id == id {
+        return false;
+    }
+    let Some(task) = s.tasks.iter_mut().find(|task| task.id == id) else {
+        return false;
+    };
+    task.state = State::Done;
+    task.exit_sig = sig;
+    true
+}
+
+/// What `/proc/<pid>/status` needs about a task: its state letter and
+/// its parent. `None` when the id names nothing the scheduler knows.
+pub struct TaskInfo {
+    /// The Linux `/proc` state string: R running, S sleeping, Z zombie.
+    pub state: &'static str,
+    /// The spawning task's id, zero for kernel-spawned tasks.
+    pub parent: u64,
+}
+
+pub fn describe(id: u64) -> Option<TaskInfo> {
+    let s = SCHED.lock_irq();
+    s.tasks
+        .iter()
+        .find(|task| task.id == id)
+        .map(|task| TaskInfo {
+            state: match task.state {
+                State::Done => "Z (zombie)",
+                State::Sleeping { .. } => "S (sleeping)",
+                State::Ready | State::Running => "R (running)",
+            },
+            parent: task.parent,
+        })
 }
 
 /// MSR of the FS base, the x86-64 thread pointer register.

@@ -21,6 +21,12 @@ cp "$ROOT/third_party/busybox/busybox" "$ROOTFS/bin/busybox"
 cp "$ROOT/third_party/dyn/bin/busybox" "$ROOTFS/bin/busybox-dyn"
 cp "$ROOT/third_party/dyn/lib/ld-musl-x86_64.so.1" "$ROOTFS/lib/ld-musl-x86_64.so.1"
 ln -s ld-musl-x86_64.so.1 "$ROOTFS/lib/libc.musl-x86_64.so.1"
+# The ktest mounts a second disk instance at /lib - the absolute interp
+# path the Alpine binary spells. A mount of the whole disk serves its
+# root, so the loader pair also lives there: /lib/ld-musl-x86_64.so.1
+# and the libc symlink ld.so resolves beside it.
+cp "$ROOT/third_party/dyn/lib/ld-musl-x86_64.so.1" "$ROOTFS/ld-musl-x86_64.so.1"
+ln -s ld-musl-x86_64.so.1 "$ROOTFS/libc.musl-x86_64.so.1"
 printf 'nivis ext2: phase 5 part 2\n' > "$ROOTFS/etc/motd"
 
 # mke2fs populates straight from the directory (-d): rev 1, 1-KiB

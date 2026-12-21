@@ -3,8 +3,16 @@
 //! The frame's IDT covers all 32 exceptions. This module installs them:
 //! page faults get the full walkthrough - address, error code, the table
 //! level the walk stopped at - every other exception names itself, its
-//! rip and its code. Either way the panic handler journals the reason and
-//! halts, instead of a triple fault resetting the machine mid-boot.
+//! rip and its code.
+//!
+//! The two halves diverge at the end. A kernel-mode fault is a kernel
+//! bug: the panic handler journals the reason and halts. A user-mode
+//! page fault is the program's own bad address - the process dies by
+//! `SIGSEGV` through the sig ray's forced-delivery path, the parent's
+//! `wait4` sees signal 11, and the kernel carries on. Other user-mode
+//! exceptions still panic: a user task reaching them means the loader
+//! or the descriptor tables lied, which is a kernel bug wearing a
+//! user costume.
 //!
 //! The diagnosis never allocates: a fault may well be the heap failing,
 //! and the journal must survive to tell about it.
@@ -13,6 +21,8 @@ use nivis_core::frame::VirtAddr;
 use nivis_core::frame::idt::{self, TrapFrame};
 use nivis_core::mm::paging::FaultCode;
 
+use crate::sched;
+use crate::sig;
 use crate::vmem;
 
 /// Installs the IDT: every exception vector covered, page faults with
@@ -41,7 +51,9 @@ fn unexpected_exception(frame: &TrapFrame, _cr2: u64) {
 }
 
 /// Page fault: journal the address, decode the error code, walk the same
-/// tables the CPU walked and say where the walk stops, then stop loudly.
+/// tables the CPU walked and say where the walk stops. A user-mode fault
+/// kills the process with a forced `SIGSEGV`; a kernel-mode one is a
+/// kernel bug and stops the machine loudly.
 fn on_page_fault(frame: &TrapFrame, cr2: u64) {
     let code = FaultCode::new(frame.error_code as u32);
     klog!(
@@ -70,6 +82,19 @@ fn on_page_fault(frame: &TrapFrame, cr2: u64) {
             "supervisor"
         }
     );
+
+    // The victim's own bad address: the CPU's user bit and the saved
+    // segment both say ring 3. Synchronous signals pierce every mask -
+    // a faulting process is beyond negotiation - so this death takes
+    // no detours through the blocked set.
+    if frame.cs & 3 == 3 {
+        klog!(
+            "  user-mode fault: SIGSEGV, pid {} dies",
+            sched::current_id()
+        );
+        sig::die_on_fault(frame);
+    }
+
     if code.reserved_bit_violation() {
         klog!("  a reserved bit was set in a table entry");
     }

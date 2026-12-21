@@ -4,12 +4,14 @@
 //! by phase 4, part 1: a real Linux-ABI ELF loaded into ring 3 - and
 //! by phase 5, part 2: the ext2 disk behind the VFS mount table - and
 //! by phase 5, part 3: the dynamic pair, a PIE busybox and the musl
-//! ld.so it names, run straight off the disk.
+//! ld.so it names, run straight off the disk - and by phase 5, part 4:
+//! procfs read through the real shell and signals delivered by default
+//! action, `kill` included.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
 //! red over the serial journal and exits QEMU through the `isa-debug-exit`
-//! device, so CI gets a deterministic status: 45 green, 46 red.
+//! device, so CI gets a deterministic status: 33 green, 35 red.
 //!
 //! Allocator checks run against the live physical allocator and must
 //! leave it as they found it: every check that allocates hands the
@@ -41,7 +43,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 45] = [
+const CHECKS: [Check; 51] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -86,6 +88,12 @@ const CHECKS: [Check; 45] = [
     ("ext2-libc-symlink", check_ext2_libc_symlink),
     ("busybox-dyn-greeting", check_busybox_dyn_greeting),
     ("busybox-dyn-exit-code", check_busybox_dyn_exit_code),
+    ("procfs-ls-root", check_procfs_ls_root),
+    ("procfs-self-cmdline", check_procfs_cmdline),
+    ("procfs-status-file", check_procfs_status),
+    ("signal-kill-term", check_signal_kill_term),
+    ("signal-kill-nine", check_signal_kill_nine),
+    ("signal-segv-fault", check_signal_segv_fault),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -655,7 +663,7 @@ fn check_user_elf_run(_info: &BootInfo) -> bool {
         return false;
     };
     let id = sched::reserve_task_id();
-    proc::create(id, image.brk, user::mmap_region_top());
+    proc::create(id, image.brk, user::mmap_region_top(), vec!["hello".into()]);
     let Ok(id) = sched::spawn_user_reserved(
         id,
         sched::UserTask {
@@ -689,7 +697,12 @@ fn run_elf(path: &'static str, argv: &[&str]) -> Result<i32, ()> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let image = user::load_elf_argv(name, &bytes, argv).map_err(|_| ())?;
     let id = sched::reserve_task_id();
-    proc::create(id, image.brk, image.mmap_top);
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        argv.iter().map(|arg| (*arg).into()).collect(),
+    );
     sched::spawn_user_reserved(
         id,
         sched::UserTask {
@@ -955,11 +968,13 @@ const DYN_BUSYBOX_PATH: &str = "/mnt/bin/busybox-dyn";
 const DYN_GREETING: &str = "hi from dynamic nivis";
 
 /// Mounts the ext2 fixture twice: at `/mnt` for the binary, and at
-/// `/lib` - the interpreter path the Alpine binary spells lives there,
-/// exactly the layout a real root carries. Both mounts come off the
-/// same disk; independent readers of a read-only fs. A half-mount is
-/// rolled back, so a failing check never leaves `/mnt` behind for the
-/// next one to trip over.
+/// `/lib` - the absolute interpreter path the Alpine binary spells.
+/// The `/lib` mount serves the disk's root, so `mkext2.sh` stages the
+/// loader pair at the root as well; a real root carries them under
+/// `/lib`, and the mount stands in for that directory. Both mounts
+/// come off the same disk; independent readers of a read-only fs. A
+/// half-mount is rolled back, so a failing check never leaves `/mnt`
+/// behind for the next one to trip over.
 fn mount_ext2_dyn() -> bool {
     let Ok(disk) = ext2::Ext2Fs::mount() else {
         return false;
@@ -987,16 +1002,24 @@ fn unmount_ext2_dyn() -> bool {
 /// The disk's dynamic binary parses at the ELF level: ET_DYN, a
 /// PT_INTERP naming the mounted /lib loader, and a DT_NEEDED entry for
 /// the musl libc - walked through the string table the way ld.so does
-/// before anything is mapped.
+/// before anything is mapped. Self-contained on purpose: the previous
+/// check unmounts /mnt, so this one mounts the pair itself.
 fn check_elf_dynamic_parse(_info: &BootInfo) -> bool {
-    let Some(bytes) = vfs::read_file(DYN_BUSYBOX_PATH) else {
+    if !mount_ext2_dyn() {
         return false;
-    };
-    user::elf_type(&bytes) == Some(user::ELF_ET_DYN)
-        && user::interp_path(&bytes).as_deref() == Some("/lib/ld-musl-x86_64.so.1")
-        && user::dynamic_needed(&bytes)
-            .iter()
-            .any(|name| name == "libc.musl-x86_64.so.1")
+    }
+    let parsed = (|| {
+        let bytes = vfs::read_file(DYN_BUSYBOX_PATH)?;
+        Some(
+            user::elf_type(&bytes) == Some(user::ELF_ET_DYN)
+                && user::interp_path(&bytes).as_deref() == Some("/lib/ld-musl-x86_64.so.1")
+                && user::dynamic_needed(&bytes)
+                    .iter()
+                    .any(|name| name == "libc.musl-x86_64.so.1"),
+        )
+    })()
+    .unwrap_or(false);
+    unmount_ext2_dyn() && parsed
 }
 
 /// A kernel-side full load of the dynamic pair: the loader maps the PIE
@@ -1070,6 +1093,89 @@ fn check_busybox_dyn_exit_code(_info: &BootInfo) -> bool {
     }
     let run = run_elf(DYN_BUSYBOX_PATH, &["busybox", "false"]);
     unmount_ext2_dyn() && matches!(run, Ok(1))
+}
+
+// ---- phase 5, part 4: procfs and signals ----
+
+/// The criterion's first half: `ls` walks the procfs root through the
+/// real getdents64, and `self` - the one entry no live pid list can
+/// miss - lands in the transcript.
+fn check_procfs_ls_root(_info: &BootInfo) -> bool {
+    matches!(run_busybox("ls /proc"), Ok(0)) && klog::console_contains("self")
+}
+
+/// `/proc/self/cmdline`: the shell's own argv, NUL-separated, printed
+/// raw. The reader is the fork-exec'd `cat`, so the bytes are its exec
+/// argv - `cat` NUL `/proc/self/cmdline` - and the path argument is
+/// readable in the output byte for byte.
+fn check_procfs_cmdline(_info: &BootInfo) -> bool {
+    matches!(run_busybox("cat /proc/self/cmdline"), Ok(0))
+        && klog::console_contains("/proc/self/cmdline")
+}
+
+/// `/proc/self/status`: the Linux columns, straight out of the
+/// registry and scheduler. `cat` prints them; the transcript proves
+/// the shape a real `ps` would grep.
+fn check_procfs_status(_info: &BootInfo) -> bool {
+    matches!(run_busybox("cat /proc/self/status"), Ok(0))
+        && klog::console_contains("Name:")
+        && klog::console_contains("State:")
+        && klog::console_contains("Pid:")
+        && klog::console_contains("PPid:")
+}
+
+/// kill by default action: `yes` writes to a ramfs file until the
+/// SIGTERM lands, `wait` collects the death, and the shell maps the
+/// signal to 128+15 - the encoding every script checks for.
+fn check_signal_kill_term(_info: &BootInfo) -> bool {
+    matches!(
+        run_busybox("yes >/tmp/yes.out & p=$!; kill $p; wait $p; echo died=$?"),
+        Ok(0)
+    ) && klog::console_contains("died=143")
+}
+
+/// Same death, SIGKILL: pierces every mask, reports 128+9.
+fn check_signal_kill_nine(_info: &BootInfo) -> bool {
+    matches!(
+        run_busybox("yes >/tmp/yes.out & p=$!; kill -9 $p; wait $p; echo died=$?"),
+        Ok(0)
+    ) && klog::console_contains("died=137")
+}
+
+/// The fault path: the static test binary with `segv` as argv[1]
+/// stores to the never-mapped zero page. The kernel answers SIGSEGV -
+/// no panic - and the wait word carries signal 11, the synchronous
+/// default action piercing every mask.
+fn check_signal_segv_fault(_info: &BootInfo) -> bool {
+    let Ok(image) = user::load_elf_argv("hello", USER_ELF, &["hello", "segv"]) else {
+        klog!("[ktest] user elf refused by the loader");
+        return false;
+    };
+    let id = sched::reserve_task_id();
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        vec!["hello".into(), "segv".into()],
+    );
+    if sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "hello",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    )
+    .is_err()
+    {
+        klog!("[ktest] user task refused by the scheduler");
+        return false;
+    }
+    // The boot task is the parent: wait4 sees the death the fault
+    // path reported - signal 11, not a code, not a panic.
+    matches!(sched::wait4(id as i64), Ok((_, _, 11)))
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

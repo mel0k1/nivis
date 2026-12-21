@@ -338,7 +338,10 @@ impl RamFs {
         })
     }
 
-    /// The directories the first programs expect.
+    /// The directories the first programs expect, plus `/dev/null`:
+    /// busybox opens it for the stdin of every background job, and an
+    /// empty ramfs file reads EOF and swallows writes - the shape a
+    /// script needs until a real device layer exists.
     pub fn make_boot_dirs(&self) {
         for dir in [
             "/bin",
@@ -352,6 +355,7 @@ impl RamFs {
         ] {
             let _ = self.mkdir(dir);
         }
+        let _ = FileSystem::create(self, "dev/null");
     }
 
     /// Imports a boot file under its ISO path, creating missing

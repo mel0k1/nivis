@@ -213,10 +213,16 @@ fn load_into(
 
     // The interpreter: mapped into the same space at the top of the
     // mmap region, entry moves to it, AT_BASE names its load address.
-    // The path resolves through the VFS - symlink hops included.
+    // The path resolves through the VFS - symlink hops included. The
+    // app's own entry survives apart: AT_ENTRY carries it to the
+    // loader, whose startup jumps there when the image is ready. An
+    // AT_ENTRY pointing back at the interpreter makes musl rerun its
+    // own startup against the now read-only RELRO - the loader's
+    // second pass faults writing DT_DEBUG into the app.
     let mut at_base = 0;
     let mut mmap_top = USER_LIMIT;
     let mut entry = entry;
+    let app_entry = entry;
     if let Some(interp) = interp_path(bytes) {
         let interp_bytes = crate::vfs::read_file(&interp).ok_or(UserError::InvalidImage)?;
         if le_u16(&interp_bytes, 16) != ELF_ET_DYN || interp_path(&interp_bytes).is_some() {
@@ -250,8 +256,10 @@ fn load_into(
 
     // The System-V initial stack: argc, argv, envp and the auxiliary
     // vector above the synthetic frame. `initial_frame_words` wants the
-    // address userspace starts at - which is where argc lives.
-    let (block_start, block) = build_stack_block(argv, name, entry, at_base, phdr_addr, phnum);
+    // address userspace starts at - which is where argc lives. AT_ENTRY
+    // rides with the app's own entry; the first frame below resumes the
+    // interpreter's.
+    let (block_start, block) = build_stack_block(argv, name, app_entry, at_base, phdr_addr, phnum);
     write_user_bytes(&mut mapper, hhdm, block_start, &block)?;
 
     let (words, frame_addr) = idt::initial_frame_words(

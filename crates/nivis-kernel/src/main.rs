@@ -30,14 +30,17 @@ mod ktest;
 mod panic;
 mod pmem;
 mod proc;
+mod procfs;
 mod ramfs;
 mod sched;
+mod sig;
 mod syscalls;
 mod user;
 mod vfs;
 mod vmem;
 
 use alloc::format;
+use alloc::string::ToString;
 use alloc::sync::Arc;
 
 use banner::BootInfo;
@@ -178,6 +181,12 @@ extern "C" fn _start() -> ! {
     // registry does: mount cycles later hand every byte back.
     let root = ramfs::RamFs::new();
     vfs::init(root.clone());
+    // procfs joins the mount table before the warm-up grows it: the
+    // node is permanent kernel infrastructure, the way the root is.
+    match vfs::mount("/proc", Arc::new(procfs::ProcFs)) {
+        Ok(()) => klog!("procfs: mounted at /proc"),
+        Err(err) => klog!("procfs: mount refused: {err:?}"),
+    }
     vfs::warm_up(|| ramfs::RamFs::new());
     root.make_boot_dirs();
     let modules = MODULES.response().map(|resp| resp.modules()).unwrap_or(&[]);
@@ -211,9 +220,9 @@ extern "C" fn _start() -> ! {
 /// the one binary. `execve` follows the link, the applet dispatch sees
 /// `argv[0]` and runs.
 fn populate_link_farm(root: &Arc<ramfs::RamFs>) {
-    const APPLETS: [&str; 14] = [
+    const APPLETS: [&str; 16] = [
         "ls", "cat", "mkdir", "rm", "cp", "mv", "uname", "sleep", "head", "tail", "wc", "clear",
-        "id", "hostname",
+        "id", "hostname", "kill", "yes",
     ];
     for dir in ["/bin", "/usr/bin", "/sbin", "/usr/sbin"] {
         for applet in APPLETS {
@@ -234,7 +243,7 @@ fn spawn_shell() {
     match user::load_elf_argv("sh", &bytes, &["sh"]) {
         Ok(image) => {
             let id = sched::reserve_task_id();
-            proc::create(id, image.brk, image.mmap_top);
+            proc::create(id, image.brk, image.mmap_top, alloc::vec!["sh".to_string()]);
             let task = sched::UserTask {
                 name: "sh",
                 address_space: image.space,

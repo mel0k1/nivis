@@ -68,7 +68,7 @@ jobs:
         run: ./scripts/mkext2.sh
 
       - name: Boot in QEMU (ktest)
-        # isa-debug-exit ends QEMU with an odd status: 45 green, 46 red.
+        # isa-debug-exit ends QEMU with an odd status: 33 green, 35 red.
         # The non-zero exit must be caught explicitly, bash -e is in effect.
         run: |
           qemu-system-x86_64 -M pc -m 1G \

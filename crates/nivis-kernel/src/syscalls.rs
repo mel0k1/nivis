@@ -8,9 +8,11 @@
 //! table a real static binary can live on: file descriptors, process
 //! memory (`brk`, anonymous `mmap`/`munmap`), and the process lifecycle
 //! (`fork` with a copied address space, `wait4` to collect it). The
-//! identity calls a libc startup expects - uid/gid, uname, the signal
-//! stubs - answer honestly or with the POSIX-equivalent no-op, so musl
-//! never sees a hard failure where Linux would succeed.
+//! identity calls a libc startup expects - uid/gid, uname - answer
+//! honestly, and the signal calls carry real state now: `kill`
+//! delivers by default action, `rt_sigprocmask` drives the blocked
+//! mask, and a delivered terminate signal ends its process the same
+//! jump `exit_group` makes (see the `sig` ray).
 //!
 //! # The dispatcher runs preemptible
 //!
@@ -42,8 +44,9 @@ use nivis_core::mm::paging::{Flags, Mapper};
 use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
 use crate::klog;
-use crate::proc::{self, Fd, Proc};
+use crate::proc::{self, Fd};
 use crate::sched;
+use crate::sig;
 use crate::user;
 use crate::vfs::{self, FileType, VfsError};
 use crate::vmem::checked_backend;
@@ -112,7 +115,10 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::MPROTECT => sys_mprotect(frame),
         number::MUNMAP => sys_munmap(frame),
         number::BRK => sys_brk(frame),
-        number::RT_SIGACTION | number::RT_SIGPROCMASK => 0, // signals: accepted, never delivered
+        number::RT_SIGACTION => 0, // handlers are parked for later; delivery stays by default action
+        number::RT_SIGPROCMASK => sys_rt_sigprocmask(frame),
+        number::KILL => sys_kill(frame),
+        number::TGKILL => tgkill(frame),
         number::IOCTL => neg(AbiError::NotATty),
         number::PREAD64 => sys_pread64(frame),
         number::READV => sys_readv(frame),
@@ -141,6 +147,83 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         }
         _ => neg(AbiError::NotImplemented),
     } as u64;
+}
+
+/// `kill(pid, sig)`: the signal ray's front door. A positive pid names
+/// the one process; the group forms (`0`, `-1`, `< -1`) have no meaning
+/// where no groups exist and answer `EINVAL` before anything else -
+/// busybox's kill sends positive pids from `$!` and `ps`, which is the
+/// shape this kernel can honor. A self-targeted terminate signal never
+/// returns: the handler hands its own frame to the exit path.
+fn sys_kill(frame: &TrapFrame) -> i64 {
+    let (pid, sig) = (frame.rdi as i64, frame.rsi as i64);
+    if pid <= 0 || !(0..=255).contains(&sig) {
+        return neg(AbiError::InvalidArgument);
+    }
+    kill_result(frame, sig::send(pid as u64, sig as u8, sched::current_id()))
+}
+
+/// The shared tail of every kill-flavored call: success, the caller's
+/// own death by signal, or the errno. A self-targeted terminate signal
+/// never returns - the frame goes to the exit path, the same jump
+/// `exit_group` makes.
+fn kill_result(frame: &TrapFrame, result: Result<sig::Send, AbiError>) -> i64 {
+    match result {
+        Ok(sig::Send::Done) => 0,
+        Ok(sig::Send::Die(sig)) => {
+            sched::exit_from_signal(core::ptr::from_ref(frame) as usize, sig)
+        }
+        Err(err) => neg(err),
+    }
+}
+
+/// `tgkill(tgid, tid, sig)`: musl's `raise` and pthread kills send it.
+/// Nivis processes are single-task, so the thread id is the process
+/// id; the group id only has to agree it names a live process.
+fn tgkill(frame: &TrapFrame) -> i64 {
+    let (tgid, tid, sig) = (frame.rdi as i64, frame.rsi as i64, frame.rdx as i64);
+    if tgid <= 0 || tid <= 0 || !(0..=255).contains(&sig) {
+        return neg(AbiError::InvalidArgument);
+    }
+    if proc::snapshot(tid as u64).is_none() {
+        return neg(AbiError::NoSuchProcess);
+    }
+    kill_result(frame, sig::send(tid as u64, sig as u8, sched::current_id()))
+}
+
+/// `rt_sigprocmask(how, set, oldset, sigsetsize)`: the blocked mask.
+/// The kernel-side sigset is 8 bytes - 64 signals, one `u64` - and any
+/// other `sigsetsize` is `EINVAL`, the same gate Linux applies. After
+/// the change lands, a parked terminate signal the new mask unblocked
+/// delivers at once: the handler exits the caller with that signal's
+/// status instead of returning a number the process will never read.
+fn sys_rt_sigprocmask(frame: &TrapFrame) -> i64 {
+    let (how, set_ptr, oldset_ptr, size) = (frame.rdi, frame.rsi, frame.rdx, frame.rcx);
+    if size != 8 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut new_mask = 0u64;
+    if set_ptr != 0 {
+        let mut stage = [0u8; 8];
+        if user::copy_from_user(set_ptr, &mut stage) != 8 {
+            return neg(AbiError::InvalidArgument);
+        }
+        new_mask = u64::from_le_bytes(stage);
+    }
+    let old = match sig::apply_mask(how, new_mask) {
+        Ok(old) => old,
+        Err(err) => return neg(err),
+    };
+    if oldset_ptr != 0 {
+        let bytes = old.to_le_bytes();
+        if user::copy_to_user(oldset_ptr, &bytes) != bytes.len() {
+            return neg(AbiError::InvalidArgument);
+        }
+    }
+    if let Some(sig) = sig::unmasked_death() {
+        sched::exit_from_signal(core::ptr::from_ref(frame) as usize, sig);
+    }
+    0
 }
 
 /// Looks up the descriptor of the calling task, cloned out of the table.
@@ -567,28 +650,23 @@ fn sys_fork(frame: &TrapFrame) -> i64 {
     let Ok(child_space) = user::clone_space(parent_space) else {
         return neg(AbiError::OutOfMemory);
     };
-    let snapshot = proc::with(parent_id, |p| {
-        (p.fds.clone(), p.cwd.clone(), p.brk, p.brk_floor, p.mmap_top)
-    });
-    let Some((fds, cwd, brk, brk_floor, mmap_top)) = snapshot else {
+    // The whole entry clones: fds, cwd, breaks, the blocked mask and
+    // the argv `/proc` serves. One field must not cross - the pending
+    // set. A signal parked against the parent would otherwise murder
+    // the child the moment it unblocks, the exact bug the POSIX rule
+    // forbids. (Cloning also keeps fork's snapshot in one place: new
+    // Proc fields ride along automatically.)
+    let Some(mut child) = proc::snapshot(parent_id) else {
         user::release_space(child_space);
         return neg(AbiError::BadFileDescriptor);
     };
+    child.pending = 0;
 
     // The id is reserved before anything depends on it: once the task is
     // in the table the tick can run it, and the child's first syscall
     // looks up its registry entry by id.
     let id = sched::reserve_task_id();
-    proc::create_cloned(
-        id,
-        Proc {
-            fds,
-            cwd,
-            brk,
-            brk_floor,
-            mmap_top,
-        },
-    );
+    proc::create_cloned(id, child);
 
     // The child starts as a copy of the parent's syscall frame, parked
     // on its own kernel stack, with rax = 0: `nivis_resume` pops it and
@@ -793,15 +871,20 @@ fn rollback(mapper: &mut Mapper<'_>, mapped: &mut Vec<u64>) {
 
 /// `wait4(pid, status, options, rusage)`: collect one child's exit.
 ///
-/// The options and rusage arguments are ignored - no signals, no
-/// accounting yet - and the status is the classic `(code << 8)` word
-/// musl decodes. Blocking waits sleep a tick between peeks.
+/// The options and rusage arguments are ignored - no accounting yet -
+/// and the status is the classic wait word musl decodes: a signal
+/// death carries the signal number in the low bits, a clean exit the
+/// code shifted up eight. Blocking waits sleep a tick between peeks.
 fn sys_wait4(frame: &TrapFrame) -> i64 {
     let (pid, status_ptr) = (frame.rdi as i64, frame.rsi);
     match sched::wait4(pid) {
-        Ok((id, code)) => {
+        Ok((id, code, sig)) => {
             if status_ptr != 0 {
-                let word = (code as u32) << 8;
+                let word = if sig != 0 {
+                    sig as u32
+                } else {
+                    (code as u32) << 8
+                };
                 let bytes = word.to_le_bytes();
                 if user::copy_to_user(status_ptr, &bytes) != bytes.len() {
                     return neg(AbiError::InvalidArgument);
@@ -1162,11 +1245,14 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
     };
     // New memory layout, old identity: fds, cwd and the process id all
     // survive; the break and the mmap region reset with the image -
-    // lower than usual when an interpreter claimed the region top.
+    // lower than usual when an interpreter claimed the region top. The
+    // argv follows the new image - `/proc` must show what now runs,
+    // not what execve replaced.
     proc::with(sched::current_id(), |p| {
         p.brk = image.brk;
         p.brk_floor = image.brk;
         p.mmap_top = image.mmap_top;
+        p.argv = argv.clone();
     });
     let old = sched::exec_replace(image.space, image.saved_rsp);
     user::release_space(old);

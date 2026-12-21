@@ -47,7 +47,12 @@ pub mod number {
     pub const WAIT4: u64 = 61;
     pub const SETGID: u64 = 106;
     pub const SETUID: u64 = 105;
+    /// `kill(pid, sig)`: the only signal entry point real shells send.
+    pub const KILL: u64 = 62;
     pub const ARCH_PRCTL: u64 = 158;
+    /// `tgkill`: musl's `raise()` and pthread kills send it; nivis
+    /// processes are single-task, so it lands on the process itself.
+    pub const TGKILL: u64 = 234;
     pub const GETDENTS64: u64 = 217;
     pub const SET_TID_ADDRESS: u64 = 218;
     /// musl routes `open` through `openat`, so the relative form is the
@@ -63,6 +68,28 @@ pub mod arch {
     pub const ARCH_SET_FS: u64 = 0x1002;
     pub const ARCH_GET_FS: u64 = 0x1003;
     pub const ARCH_GET_GS: u64 = 0x1004;
+}
+
+/// `rt_sigprocmask` request codes, Linux encoding. The set argument
+/// carries one signal bit per bit, bit `(sig - 1)`.
+pub mod sig_how {
+    /// Add the set's bits to the blocked mask.
+    pub const SIG_BLOCK: u64 = 0;
+    /// Remove the set's bits from the blocked mask.
+    pub const SIG_UNBLOCK: u64 = 1;
+    /// Replace the blocked mask with the set.
+    pub const SIG_SETMASK: u64 = 2;
+}
+
+/// Signal numbers of the Linux ABI, the ones the default-action table
+/// and the wait4 status encoding talk in.
+pub mod sig_number {
+    pub const SIGKILL: u8 = 9;
+    pub const SIGSEGV: u8 = 11;
+    pub const SIGTERM: u8 = 15;
+    /// Highest signal number the kernel delivers; above it, `kill` is
+    /// an `EINVAL`.
+    pub const NSIG: u8 = 31;
 }
 
 /// File-descriptor flag bits of the `open` family, Linux encoding.
@@ -116,6 +143,14 @@ mod tests {
         assert_eq!(super::arch::ARCH_SET_FS, 0x1002);
         assert_eq!(super::number::EXIT, 60);
         assert_eq!(super::number::EXIT_GROUP, 231);
+        assert_eq!(super::number::KILL, 62);
+        assert_eq!(super::number::TGKILL, 234);
+        assert_eq!(super::sig_how::SIG_BLOCK, 0);
+        assert_eq!(super::sig_how::SIG_UNBLOCK, 1);
+        assert_eq!(super::sig_how::SIG_SETMASK, 2);
+        assert_eq!(super::sig_number::SIGKILL, 9);
+        assert_eq!(super::sig_number::SIGSEGV, 11);
+        assert_eq!(super::sig_number::SIGTERM, 15);
     }
 
     #[test]

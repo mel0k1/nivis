@@ -1,5 +1,6 @@
 //! The process registry: everything a ring-3 task owns beyond its page
-//! tables - file descriptors, working directory, heap breaks.
+//! tables - file descriptors, working directory, heap breaks, the
+//! signal state and the argv `/proc` serves from.
 //!
 //! Roadmap phase 4, part 2. The scheduler's `Task` stays a bare thread:
 //! identity, stacks, parked frame. This registry holds the per-process
@@ -36,6 +37,13 @@ pub enum Fd {
 }
 
 /// One process's kernel-visible state.
+///
+/// `Clone` exists for `fork`: the child inherits every field but the
+/// pending signals, which the syscall layer clears after cloning - a
+/// signal aimed at the parent must not murder the child, the POSIX
+/// rule. Cloning the whole entry replaces the field-by-field tuple
+/// snapshot the first `fork` hand-rolled.
+#[derive(Clone)]
 pub struct Proc {
     /// Descriptors by slot; `None` is a closed slot. 0-2 are the console.
     pub fds: Vec<Option<Fd>>,
@@ -50,6 +58,17 @@ pub struct Proc {
     /// Top of the mmap region: anonymous mappings grow down from just
     /// below the stack, so the highest mmap address never meets `brk`.
     pub mmap_top: u64,
+    /// Blocked signals, one bit per signal number: bit `sig - 1`.
+    /// `SIGKILL` and `SIGSTOP` never set - the sig ray strips them,
+    /// the way Linux silently ignores attempts to block them.
+    pub blocked: u64,
+    /// Signals that arrived while blocked and wait for an unblock.
+    /// Not inherited by `fork` children; cleared when the process dies.
+    pub pending: u64,
+    /// The argv `execve` installed - the raw material `/proc` serves
+    /// through `cmdline` and `status`. Empty until the first `execve`
+    /// for tasks spawned without one.
+    pub argv: Vec<String>,
 }
 
 /// Per-process state by scheduler task id.
@@ -63,8 +82,9 @@ pub const MAX_FDS: usize = 64;
 /// Creates the process entry for a freshly spawned task: three console
 /// descriptors, cwd at the root, heap break and mmap region top from
 /// the loader - the top sits lower than the stack when the image
-/// carries an ELF interpreter.
-pub fn create(id: u64, brk: u64, mmap_top: u64) {
+/// carries an ELF interpreter. `argv` feeds `/proc` - pass what the
+/// spawner handed the loader.
+pub fn create(id: u64, brk: u64, mmap_top: u64, argv: Vec<String>) {
     let mut procs = PROCS.lock();
     procs.insert(
         id,
@@ -74,6 +94,9 @@ pub fn create(id: u64, brk: u64, mmap_top: u64) {
             brk,
             brk_floor: brk,
             mmap_top,
+            blocked: 0,
+            pending: 0,
+            argv,
         },
     );
 }
@@ -91,13 +114,26 @@ pub fn release(id: u64) {
     procs.remove(&id);
 }
 
+/// The entry cloned out of the table, `fork`'s starting point and the
+/// procfs renderer's read-only window. `None` when no such process -
+/// also the registry's definition of "is a process at all": kernel
+/// threads own no entry and stay out of `kill`'s reach.
+pub fn snapshot(id: u64) -> Option<Proc> {
+    PROCS.lock().get(&id).cloned()
+}
+
+/// Every process id, ascending - the procfs root's directory listing.
+pub fn ids() -> Vec<u64> {
+    PROCS.lock().keys().copied().collect()
+}
+
 /// Pre-allocates the registry's one permanent node.
 ///
 /// A BTreeMap keeps its node once grown, empty or not. Warming it at
 /// boot - before any ktest heap baseline - makes it permanent kernel
 /// infrastructure, the same way the scheduler's task table reserve is.
 pub fn warm_up() {
-    create(u64::MAX, 0, 0);
+    create(u64::MAX, 0, 0, Vec::new());
     release(u64::MAX);
 }
 
@@ -141,6 +177,9 @@ mod tests {
             cwd: String::new(),
             brk: 0,
             mmap_top: 0,
+            blocked: 0,
+            pending: 0,
+            argv: Vec::new(),
         };
         assert_eq!(next_fd(&proc), Some(3));
         proc.fds.push(None);

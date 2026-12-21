@@ -264,17 +264,33 @@ pub fn resolve(path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
 
 /// [`resolve`], with symlinks followed. Each hop re-enters the mount
 /// table, so an absolute link target crosses mounts the same way the
-/// path it came from did. Two hops at most: the boot link farm is
-/// flat, longer chains are a bug, not a shape.
+/// path it came from did. A relative target resolves against the
+/// directory holding the link - the POSIX rule - so the libc symlink
+/// sitting next to its loader finds it without a leading slash. Two
+/// hops at most: the boot link farm is flat, longer chains are a bug,
+/// not a shape. (`..` in a target lands at the root, the same refusal
+/// the canonicalizer makes everywhere.)
 pub fn resolve_follow(path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
-    let mut node = resolve(path)?;
+    let mut current = join("", path);
+    let mut node = resolve(&current)?;
     for _ in 0..2 {
         let Some(target) = node.link_target() else {
             break;
         };
-        node = resolve(&target)?;
+        current = join(parent_of(&current), &target);
+        node = resolve(&current)?;
     }
     Ok(node)
+}
+
+/// The directory part of a canonical path, the symlink hop's base:
+/// everything before the last `/`, or the empty string when the path
+/// has none - a link sitting in the root.
+fn parent_of(path: &str) -> &str {
+    match path.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
 }
 
 /// [`resolve`], creating the file when missing - the `O_CREAT` half
