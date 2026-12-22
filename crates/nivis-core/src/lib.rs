@@ -18,6 +18,7 @@ extern crate alloc;
 pub mod flake;
 pub mod frame;
 pub mod mm;
+pub mod netray;
 
 /// Version of the kernel workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
