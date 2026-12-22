@@ -34,7 +34,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nivis_core::frame::{AtaError, VirtioError, ata_read_sectors, virtio_blk_read};
+use nivis_core::frame::{AtaError, NvmeError, VirtioError, ata_read_sectors, virtio_blk_read};
 
 use crate::vfs::{DT_UNKNOWN, FileSystem, FileType, VfsError, VfsNode, dirent_type, write_dirent};
 
@@ -47,6 +47,9 @@ pub enum Backend {
     Ata,
     /// The probed virtio-blk disk, DMA through bounce frames.
     VirtioBlk,
+    /// The probed NVMe controller, PRP reads through the HHDM. The
+    /// backend real machines carry first - phase 10, part 2.
+    Nvme,
 }
 
 /// Inode number of the root directory; ext2 fixes it.
@@ -640,6 +643,11 @@ fn read_bytes(offset: u64, bytes: usize, backend: Backend) -> Result<Vec<u8>, Vf
             Backend::Ata => match ata_read_sectors(lba, sectors, &mut raw) {
                 Ok(()) => Ok(()),
                 Err(AtaError::NoDrive) => Err(VfsError::NotFound),
+                Err(_) => Err(VfsError::Io),
+            },
+            Backend::Nvme => match nivis_core::frame::nvme_read_sectors(lba, sectors, &mut raw) {
+                Ok(()) => Ok(()),
+                Err(NvmeError::NoDevice) => Err(VfsError::NotFound),
                 Err(_) => Err(VfsError::Io),
             },
             Backend::VirtioBlk => match virtio_blk_read(lba, sectors, &mut raw) {

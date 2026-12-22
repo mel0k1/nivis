@@ -23,6 +23,7 @@ mod fbcon;
 mod font8x8;
 pub mod gdt;
 pub mod idt;
+mod nvme;
 mod phys;
 pub mod pic;
 pub mod pit;
@@ -41,6 +42,11 @@ pub use cpu::{
     enable_sse, halt, halt_until_interrupt, invlpg, qemu_exit, read_msr, write_msr,
 };
 pub use fbcon::{ChannelMask, Screen};
+pub use nvme::{
+    init as nvme_init, model as nvme_model, probe_bar as nvme_probe_bar,
+    read_sectors as nvme_read_sectors, sectors as nvme_sectors,
+    write_sectors as nvme_write_sectors, NvmeError, DMA_FRAMES as NVME_DMA_FRAMES,
+};
 pub use phys::{phys_slice, phys_slice_mut, virt_slice_mut};
 pub use serial::Serial;
 pub use virtio::{

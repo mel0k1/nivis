@@ -21,8 +21,11 @@ NET=${NET:-off}
 # The firmware under test: bios (SeaBIOS, the default) or ovmf - the
 # same ISO through real firmware, the UEFI half of the phase 9 gate.
 FIRMWARE=${FIRMWARE:-bios}
-OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
-OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
+# The sandbox sysroot carries OVMF when the system paths do not.
+OVMF_SYS=/usr/share/OVMF
+[ -d "$OVMF_SYS" ] || OVMF_SYS=/home/z/my-project/scripts/sysroot/usr/share/OVMF
+OVMF_CODE=${OVMF_CODE:-$OVMF_SYS/OVMF_CODE_4M.fd}
+OVMF_VARS=${OVMF_VARS:-$OVMF_SYS/OVMF_VARS_4M.fd}
 
 echo "== kernel (net ray: $NET) =="
 NIVIS_NET=$NET cargo build --release --target x86_64-unknown-none
@@ -34,6 +37,7 @@ echo "== iso =="
 echo "== disks =="
 ./scripts/mkext2.sh
 cp build/ext2.img build/ext2-virtio.img
+cp build/ext2.img build/ext2-nvme.img
 
 echo "== http server (motd for the wget check) =="
 mkdir -p build/ktest-www
@@ -67,6 +71,8 @@ qemu-system-x86_64 -M pc -m 1G ${QEMU_BIOS_DIRS:-} $FW_ARGS \
     -drive file=build/ext2.img,if=ide,format=raw \
     -drive if=none,id=dv0,file=build/ext2-virtio.img,format=raw \
     -device virtio-blk-pci,drive=dv0 \
+    -drive if=none,id=nv0,file=build/ext2-nvme.img,format=raw \
+    -device nvme,drive=nv0,serial=nivis01 \
     -netdev user,id=n0 \
     -device virtio-net-pci,netdev=n0 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \

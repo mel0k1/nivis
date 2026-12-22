@@ -60,7 +60,10 @@ use limine::{
 };
 use nivis_core::{
     VERSION,
-    frame::{ChannelMask, Screen, Serial, ata_drive, ata_probe, enable_sse, gdt, syscall, virtio},
+    frame::{
+        ChannelMask, NVME_DMA_FRAMES, Screen, Serial, ata_drive, ata_probe, enable_sse, gdt,
+        nvme_init, nvme_probe_bar, nvme_sectors, syscall, virtio,
+    },
 };
 
 // End of the kernel image in the virtual address space; the linker
@@ -243,6 +246,52 @@ extern "C" fn _start() -> ! {
         net::init(Some(mac));
     } else {
         net::init(None);
+    }
+
+    // The NVMe controller (phase 10, part 2): the PCI MMIO disk real
+    // machines carry. Its DMA frames join the virtio pair as permanent
+    // boot setup - probed before any baseline the no-leak checks
+    // compare, the way the virtio pair is. The BAR rides its own
+    // mapping: the HHDM covers RAM, not the PCI hole, so two pages of
+    // slot 510 past the heap host the registers, uncached.
+    const NVME_MMIO_BASE: u64 = 0xffffff0800000000;
+    let nvme_base = pmem::alloc_contiguous(NVME_DMA_FRAMES);
+    let bar_phys = nvme_probe_bar();
+    if let (Some(base), Some(bar_phys)) = (nvme_base, bar_phys) {
+        let mapped = vmem::with_mapper(|mapper| {
+            for page in 0..2u64 {
+                let virt = NVME_MMIO_BASE + page * nivis_core::mm::FRAME_SIZE;
+                let rights = nivis_core::mm::Flags::WRITABLE.union(nivis_core::mm::Flags::NO_CACHE);
+                mapper
+                    .map_frame(
+                        nivis_core::frame::VirtAddr::new(virt),
+                        bar_phys / nivis_core::mm::FRAME_SIZE + page,
+                        rights,
+                    )
+                    .map_err(|_| ())?;
+            }
+            Ok::<(), ()>(())
+        });
+        let mut nvme_frames = [0u64; NVME_DMA_FRAMES as usize];
+        for (index, slot) in nvme_frames.iter_mut().enumerate() {
+            *slot = (base + index as u64) * nivis_core::mm::FRAME_SIZE;
+        }
+        let outcome = mapped
+            .ok_or(nivis_core::frame::NvmeError::BadRegisters)
+            .and_then(|_| {
+                // Safety: the frames are kernel-reserved pages, HHDM-mapped
+                // - the DMA contract the virtio boot carries too. The BAR
+                // pages are mapped above, uncached.
+                unsafe { nvme_init(&nvme_frames, info.hhdm_offset, NVME_MMIO_BASE) }
+            });
+        match outcome {
+            Ok(name) => klog!(
+                "nvme: controller {} - {} sectors",
+                name,
+                nvme_sectors().unwrap_or(0)
+            ),
+            Err(err) => klog!("nvme: bring-up refused: {err:?}"),
+        }
     }
 
     // The virtio DMA regions are permanent boot setup, the way the

@@ -244,6 +244,10 @@ fn bootinfo_bytes() -> Vec<u8> {
     if let Some(sectors) = nivis_core::frame::virtio_blk_sectors() {
         text.push_str(&format!("storage: virtio-blk {sectors} sectors\n"));
     }
+    if let Some(sectors) = nivis_core::frame::nvme_sectors() {
+        let model = nivis_core::frame::nvme_model().unwrap_or_default();
+        text.push_str(&format!("storage: nvme '{model}' {sectors} sectors\n"));
+    }
     text.into_bytes()
 }
 

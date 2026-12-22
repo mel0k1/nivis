@@ -53,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 70] = [
+const CHECKS: [Check; 73] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -122,6 +122,9 @@ const CHECKS: [Check; 70] = [
     ("mem-limit-kill", check_mem_limit),
     ("sysinfo-call", check_sysinfo),
     ("procfs-bootinfo", check_procfs_bootinfo),
+    ("nvme-identify", check_nvme_identify),
+    ("nvme-read", check_nvme_read),
+    ("ext2-nvme-mount", check_ext2_nvme_mount),
     ("fetch-panel", check_fetch_panel),
     ("sched-no-leak", check_sched_no_leak),
 ];
@@ -1613,6 +1616,39 @@ fn check_mem_limit(_info: &BootInfo) -> bool {
         return false;
     }
     matches!(sched::wait4(id as i64), Ok((_, _, 9)))
+}
+
+// ---- phase 10, part 2: NVMe, the disk real machines boot from ----
+
+/// The controller answered identify and reports a sane namespace size.
+fn check_nvme_identify(_info: &BootInfo) -> bool {
+    nivis_core::frame::nvme_sectors().is_some_and(|sectors| sectors > 0)
+}
+
+/// Sector reads through the PRP path: the ext2 superblock's sector
+/// carries the magic at +56 (byte 1080 of the filesystem).
+fn check_nvme_read(_info: &BootInfo) -> bool {
+    let mut sector = [0u8; 512];
+    let read = nivis_core::frame::nvme_read_sectors(2, 1, &mut sector);
+    read.is_ok() && u16::from_le_bytes([sector[56], sector[57]]) == 0xEF53
+}
+
+/// The ext2 backend mounts from the NVMe disk: the fixture's motd
+/// byte-exact through the VFS. Unmounted afterwards, the way the ATA
+/// check leaves its mount.
+fn check_ext2_nvme_mount(_info: &BootInfo) -> bool {
+    let Ok(fs) = ext2::Ext2Fs::mount_backend(ext2::Backend::Nvme) else {
+        klog!("[ktest] ext2-nvme superblock refused");
+        return false;
+    };
+    if vfs::mount("/mnt-nvme", fs).is_err() {
+        return false;
+    }
+    let motd =
+        vfs::read_file("/mnt-nvme/etc/motd").is_some_and(|bytes| bytes == EXT2_MOTD.as_bytes());
+    let listing =
+        vfs::resolve("/mnt-nvme/lost+found").is_ok_and(|node| node.kind() == FileType::Dir);
+    vfs::unmount("/mnt-nvme").is_ok() && motd && listing
 }
 
 // ---- phase 10, part 1: the fetch panel ----
