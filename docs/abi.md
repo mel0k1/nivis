@@ -48,6 +48,7 @@
 | 79 | `getcwd` | |
 | 80 | `chdir` | |
 | 96 | `gettimeofday` | тик-часы |
+| 99 | `sysinfo` | uptime (тики × 100), totalram/freeram от PMM, счётчик процессов; loads/swap/high - честные нули, mem_unit=1 |
 | 102 | `getuid` | 0 (single-user) |
 | 104 | `getgid` | 0 |
 | 105 | `setuid` | 0, no-op |

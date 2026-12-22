@@ -281,6 +281,14 @@ pub fn baseline_free() -> Option<u64> {
     (value != u64::MAX).then_some(value)
 }
 
+/// The memory facts the `sysinfo` ABI serves: (total, free) frames.
+/// Total counts every usable frame the memory map offered, free is the
+/// live allocator's count - the pair the fetch panel and a libc's
+/// sysinfo report as totalram/freeram.
+pub fn memory_facts() -> (u64, u64) {
+    with_pmm(|bitmap, regions, _| (regions.frame_count(), bitmap.free_count())).unwrap_or((0, 0))
+}
+
 /// Re-captures the free-frame baseline.
 ///
 /// Permanent claims made after `init` - the heap's frames, its page

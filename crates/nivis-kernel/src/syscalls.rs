@@ -54,6 +54,7 @@ use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
 use crate::ipc;
 use crate::klog;
+use crate::pmem;
 use crate::proc::{self, Fd};
 use crate::sched;
 use crate::sig;
@@ -144,6 +145,7 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::CLONE => sys_clone(frame),
         number::CHROOT => sys_chroot(frame),
         number::UNAME => sys_uname(frame),
+        number::SYSINFO => sys_sysinfo(frame),
         number::FCNTL => sys_fcntl(frame),
         number::GETCWD => sys_getcwd(frame),
         number::CHDIR => sys_chdir(frame),
@@ -1254,6 +1256,32 @@ fn sys_uname(frame: &TrapFrame) -> i64 {
     }
     let moved = user::copy_to_user(frame.rdi, &fields);
     if moved != fields.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// `sysinfo(info)`: the uptime and memory facts a libc panel asks for.
+/// The struct shape the ABI pins: 104 bytes on x86-64, `long` uptime,
+/// three load averages, total/free/shared/buffer/swap longs, a `u16`
+/// process count with its pad, the high-memory pair, `mem_unit`. The
+/// fields nivis has no source for - loads, swap, the high halves -
+/// still get written, as the zeros they honestly are.
+fn sys_sysinfo(frame: &TrapFrame) -> i64 {
+    // Byte offsets of the struct, laid out once: uptime 0, loads 8,
+    // totalram 32, freeram 40, shared 48, buffer 56, totalswap 64,
+    // freeswap 72, procs 80 (u16), pad 82, totalhigh 84, freehigh 92,
+    // mem_unit 100 (u32).
+    const STRUCT_LEN: usize = 104;
+    let (total_frames, free_frames) = pmem::memory_facts();
+    let mut fields = [0u8; STRUCT_LEN];
+    fields[0..8].copy_from_slice(&(sched::ticks() / sched::TICK_HZ).to_le_bytes());
+    fields[32..40].copy_from_slice(&total_frames.saturating_mul(FRAME_SIZE).to_le_bytes());
+    fields[40..48].copy_from_slice(&free_frames.saturating_mul(FRAME_SIZE).to_le_bytes());
+    fields[80..82].copy_from_slice(&(proc::ids_in_current_ns().len() as u16).to_le_bytes());
+    fields[100..104].copy_from_slice(&1u32.to_le_bytes()); // mem_unit = 1 byte
+    let moved = user::copy_to_user(frame.rdi, &fields);
+    if moved != STRUCT_LEN {
         return neg(AbiError::InvalidArgument);
     }
     0

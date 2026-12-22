@@ -27,6 +27,10 @@ pub mod number {
     pub const DUP2: u64 = 33;
     pub const FORK: u64 = 57;
     pub const UNAME: u64 = 63;
+    /// Memory and uptime facts: the `struct sysinfo` shape, 104 bytes
+    /// on x86-64. The panel binaries (fetch) and a libc's sysinfo read
+    /// it.
+    pub const SYSINFO: u64 = 99;
     pub const FCNTL: u64 = 72;
     pub const GETCWD: u64 = 79;
     pub const CHDIR: u64 = 80;

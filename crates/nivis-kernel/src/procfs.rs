@@ -48,6 +48,8 @@ use crate::vfs::{DT_DIR, DT_REG, FileSystem, FileType, VfsError, VfsNode, write_
 /// per-process files carved from the pid. Stability across calls is
 /// what `ls` cares about, uniqueness is what it checks.
 const ROOT_INO: u64 = 1;
+/// The boot facts file's node number: fixed, outside the pid carving.
+const BOOT_INO: u64 = 2;
 
 /// A rendered file: content frozen at open time, the way `/proc` reads
 /// behave - a long `cat` on a dying process still sees a consistent
@@ -66,10 +68,11 @@ struct DirNode {
 }
 
 impl DirNode {
-    /// The procfs root, rendered now: `self` first, pids ascending.
+    /// The procfs root, rendered now: the boot facts file, `self`,
+    /// then pids ascending.
     fn root() -> Self {
-        let mut names = vec![String::from("self")];
-        let mut types = vec![DT_DIR];
+        let mut names = vec![String::from("bootinfo"), String::from("self")];
+        let mut types = vec![DT_REG, DT_DIR];
         // The caller's pid namespace spells the listing: local pids of
         // its members only, the wall holding for `ls /proc`.
         names.extend(
@@ -102,6 +105,15 @@ impl FileSystem for ProcFs {
     fn lookup(&self, path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
         if path.is_empty() {
             return Ok(Arc::new(DirNode::root()));
+        }
+        // The boot facts file: no pid in the path, rendered from the
+        // snapshot the boot recorded. Namespace-independent on purpose
+        // - the firmware is one fact no wall can rename.
+        if path == "bootinfo" {
+            return Ok(Arc::new(ProcFile {
+                ino: BOOT_INO,
+                content: bootinfo_bytes(),
+            }));
         }
         let (head, rest) = match path.split_once('/') {
             Some((head, rest)) => (head, rest),
@@ -187,6 +199,51 @@ fn status_bytes(pid: u64, argv: &[String]) -> Vec<u8> {
     text.push_str(&format!("Pid:\t{pid}\n"));
     text.push_str(&format!("PPid:\t{parent}\n"));
     text.push_str("Threads:\t1\n");
+    text.into_bytes()
+}
+
+/// `/proc/bootinfo`, the boot facts a ring-3 panel reads: firmware,
+/// bootloader, usable memory, framebuffer, and one `storage:` line per
+/// block device the drivers probed. Rendered live at every read, the
+/// procfs way - a driver that probes later shows up on the next read.
+/// The fetch applet prints these lines as its info column, so the
+/// panel grows new drivers without growing itself.
+fn bootinfo_bytes() -> Vec<u8> {
+    let mut text = String::new();
+    let _ = crate::banner::facts(|facts| {
+        let Some(facts) = facts else {
+            text.push_str("firmware: unknown\n");
+            return;
+        };
+        text.push_str("firmware: ");
+        text.push_str(&facts.firmware);
+        text.push('\n');
+        if facts.bootloader_name.is_empty() {
+            text.push_str("bootloader: unknown\n");
+        } else {
+            text.push_str("bootloader: ");
+            text.push_str(&facts.bootloader_name);
+            text.push(' ');
+            text.push_str(&facts.bootloader_version);
+            text.push('\n');
+        }
+        text.push_str(&format!("mem usable: {} MiB\n", facts.usable_mib));
+        match facts.fb {
+            Some((w, h, bpp)) => text.push_str(&format!("framebuffer: {w}x{h}x{bpp}\n")),
+            None => text.push_str("framebuffer: none\n"),
+        }
+    });
+
+    if let Some(drive) = nivis_core::frame::ata_drive() {
+        text.push_str(&format!(
+            "storage: ata '{}' {} sectors\n",
+            drive.model(),
+            drive.sectors
+        ));
+    }
+    if let Some(sectors) = nivis_core::frame::virtio_blk_sectors() {
+        text.push_str(&format!("storage: virtio-blk {sectors} sectors\n"));
+    }
     text.into_bytes()
 }
 

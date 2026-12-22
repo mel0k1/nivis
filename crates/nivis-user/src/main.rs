@@ -51,6 +51,7 @@ const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
 const SYS_BRK: u64 = 12;
 const SYS_UNAME: u64 = 63;
+const SYS_SYSINFO: u64 = 99;
 const SYS_EXECVE: u64 = 59;
 const SYS_GETPID: u64 = 39;
 const SYS_GETPPID: u64 = 110;
@@ -434,6 +435,51 @@ fn mode_container() -> ! {
     unreachable!("exit never returns");
 }
 
+/// `sysinfo`: the real ABI call, the struct shape decoded field by
+/// field - uptime, totalram/freeram, the process count, mem_unit.
+/// The sanity gates: nonzero memory, at least one process (this one),
+/// the unit a byte. The marker line is what the ktest greps.
+fn mode_sysinfo() -> ! {
+    let mut info = [0u8; 104];
+    let ret = syscall3(SYS_SYSINFO, info.as_mut_ptr() as u64, 0, 0);
+    if ret != 0 {
+        say(b"sysinfo: call refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let uptime = i64::from_le_bytes(info[0..8].try_into().unwrap()) as u64;
+    let totalram = u64::from_le_bytes(info[32..40].try_into().unwrap());
+    let freeram = u64::from_le_bytes(info[40..48].try_into().unwrap());
+    let procs = u16::from_le_bytes(info[80..82].try_into().unwrap());
+    let mem_unit = u32::from_le_bytes(info[100..104].try_into().unwrap());
+
+    let mut uts = [0u8; 6 * 65];
+    let _ = syscall3(SYS_UNAME, uts.as_mut_ptr() as u64, 0, 0);
+    let nodename = &uts[65..130];
+    let end = nodename.iter().position(|&b| b == 0).unwrap_or(nodename.len());
+
+    let mib = 1024 * 1024;
+    say(b"sysinfo uptime=");
+    say_u64(uptime);
+    say(b" total_mib=");
+    say_u64(totalram / mib);
+    say(b" free_mib=");
+    say_u64(freeram / mib);
+    say(b" procs=");
+    say_u64(procs as u64);
+    say(b" host=");
+    say(&nodename[..end]);
+    say(b"\n");
+    if totalram > 0 && freeram <= totalram && procs > 0 && mem_unit == 1 {
+        say(b"sysinfo-ok\n");
+        syscall3(SYS_EXIT, 0, 0, 0);
+    } else {
+        say(b"sysinfo: facts read wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+    }
+    unreachable!("exit never returns");
+}
+
 /// `limit`: a one-megabyte `RLIMIT_AS`, then the break keeps growing.
 /// The kernel must answer the violation with SIGKILL before the
 /// caller can print another byte.
@@ -484,6 +530,9 @@ extern "C" fn nivis_user_main(argc: u64, second: u64) -> ! {
         }
         if arg_is(second, b"container\0") {
             mode_container();
+        }
+        if arg_is(second, b"sysinfo\0") {
+            mode_sysinfo();
         }
         if arg_is(second, b"limit\0") {
             mode_limit();

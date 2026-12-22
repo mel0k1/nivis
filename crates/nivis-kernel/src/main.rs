@@ -7,8 +7,8 @@
 //! Boot through Limine, bring up the frame
 //! console, take physical memory, then virtual memory - own page tables
 //! and a kernel heap - then raise threads and the preemptive tick, own
-//! the descriptor tables, arm the syscall instruction, and print the
-//! banner. The boot protocol hands us long mode, a stack, the
+//! the descriptor tables, arm the syscall instruction, and journal the
+//! boot facts. The boot protocol hands us long mode, a stack, the
 //! higher-half mapping and boot information; everything below is Rust.
 
 #![no_std]
@@ -72,6 +72,11 @@ unsafe extern "C" {
 /// The net ray process, built by the build step and embedded here:
 /// when the flag puts the ray off-frame, this image becomes netd.
 static NETD_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/netd.elf"));
+
+/// The fetch applet, built by the build step and embedded here: the
+/// system face, raised on demand from the shell where the boot banner
+/// used to be.
+static FETCH_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fetch.elf"));
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -168,6 +173,11 @@ extern "C" fn _start() -> ! {
     // any test baseline to be skewed by them: the console transcript's
     // buffer and the process registry's node.
     klog::console_init();
+    // The boot facts the procfs file and the shell's fetch serve: no
+    // banner draws any more, and the facts are permanent boot setup -
+    // recorded before the first baseline, allocated on the heap the
+    // vmem boot just raised.
+    banner::record(&info);
     // The root namespace first: every registry entry clones it.
     ns::init();
     proc::warm_up();
@@ -265,8 +275,22 @@ extern "C" fn _start() -> ! {
     root.import("/bin/netd", NETD_ELF);
     populate_link_farm(&root);
 
-    banner::print_serial(&info);
-    banner::draw_screen(&info);
+    // The fetch applet rides the ramfs: the system face the shell
+    // raises on demand - plus the `banner` alias the old name keeps.
+    root.import("/bin/fetch", FETCH_ELF);
+    root.create_symlink("/bin/banner", "/bin/fetch");
+
+    // One provenance line in the journal, where the art banner used to
+    // be: which firmware booted the image, at a glance in the ktest log.
+    if info.bootloader_name.is_empty() {
+        klog!("boot: boot-info response missing");
+    } else {
+        klog!(
+            "boot: limine {} on {}, long mode",
+            info.bootloader_version,
+            info.firmware
+        );
+    }
 
     // Threads and the tick: the boot thread joins the table first, then
     // the timer starts rotating it. Everything from here on runs
@@ -376,7 +400,7 @@ fn populate_link_farm(root: &Arc<ramfs::RamFs>) {
 
 /// Raises the ramfs shell as the first user process, or journals why
 /// the boot has no shell: without `/bin/busybox` there is no fallback,
-/// and the banner stays on screen for whoever watches.
+/// and the boot journal carries the facts for whoever watches.
 fn spawn_shell() {
     let Some(bytes) = vfs::read_file("/bin/busybox") else {
         klog!("shell: /bin/busybox missing from the ramfs, idle boot");

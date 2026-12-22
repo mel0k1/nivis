@@ -49,7 +49,7 @@ pub fn console_record(bytes: &[u8]) {
     log.extend_from_slice(bytes);
 }
 
-/// True when the transcript contains `needle`.
+/// True when the transcript contains `needle`..
 pub fn console_contains(needle: &str) -> bool {
     let log = CONSOLE_LOG.lock();
     memmem(log.as_slice(), needle.as_bytes())

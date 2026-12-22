@@ -11,7 +11,9 @@
 //! then phase 7 adds the IPC ray's channels with rights and the net
 //! ray serving the same checks from ring 3 in the off-frame position,
 //! and phase 8 adds namespaces, chroot jails and the memory wall, the
-//! busybox container the isolation criterion asks for.
+//! busybox container the isolation criterion asks for - and phase 10,
+//! part 1, the fetch panel: the sysinfo ABI call, the boot facts file
+//! under /proc, and the applet that replaced the boot banner.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
@@ -51,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 67] = [
+const CHECKS: [Check; 70] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -118,6 +120,9 @@ const CHECKS: [Check; 67] = [
     ("chroot-jail", check_chroot_jail),
     ("busybox-container", check_busybox_container),
     ("mem-limit-kill", check_mem_limit),
+    ("sysinfo-call", check_sysinfo),
+    ("procfs-bootinfo", check_procfs_bootinfo),
+    ("fetch-panel", check_fetch_panel),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -1608,6 +1613,76 @@ fn check_mem_limit(_info: &BootInfo) -> bool {
         return false;
     }
     matches!(sched::wait4(id as i64), Ok((_, _, 9)))
+}
+
+// ---- phase 10, part 1: the fetch panel ----
+
+/// The `sysinfo` ABI call, driven by the real ring-3 fixture: the
+/// struct shape decoded user-side, the sanity gates (nonzero memory,
+/// a live process count, the byte unit) user-side too - the marker
+/// line only prints when every field read back sane.
+fn check_sysinfo(_info: &BootInfo) -> bool {
+    let Ok(image) = user::load_elf_argv("nivis-user", USER_ELF, &["nivis-user", "sysinfo"]) else {
+        return false;
+    };
+    let id = sched::reserve_task_id();
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        vec!["nivis-user".into(), "sysinfo".into()],
+    );
+    let Ok(id) = sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "nivis-user",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    ) else {
+        return false;
+    };
+    matches!(sched::join(id), Ok(0))
+        && klog::console_contains("sysinfo-ok")
+        && klog::console_contains("uptime=")
+}
+
+/// `/proc/bootinfo` carries the boot facts: the firmware the boot
+/// protocol named, the framebuffer, a `storage:` line per probed
+/// block device.
+fn check_procfs_bootinfo(info: &BootInfo) -> bool {
+    let Some(bytes) = vfs::read_file("/proc/bootinfo") else {
+        return false;
+    };
+    let text = String::from_utf8(bytes).unwrap_or_default();
+    text.contains("firmware: ")
+        && text.contains(info.firmware)
+        && text.contains("framebuffer: ")
+        && text.contains("storage: ")
+}
+
+/// The fetch applet from the ramfs: the fastfetch-style panel with the
+/// bee, driven through the `fetch` name and the `banner` alias - the
+/// panel shows the OS string, the mascot art and the kernel-rendered
+/// storage lines.
+fn check_fetch_panel(_info: &BootInfo) -> bool {
+    // busybox cat over the same file: the syscall path's view of
+    // /proc/bootinfo, the control next to the applet's own read.
+    let cat =
+        matches!(run_busybox("cat /proc/bootinfo"), Ok(0)) && klog::console_contains("firmware: ");
+    let fetch = cat
+        && matches!(run_elf("/bin/fetch", &["fetch"]), Ok(0))
+        && klog::console_contains("Nivis ")
+        && klog::console_contains("storage: ");
+    let alias =
+        matches!(run_elf("/bin/banner", &["banner"]), Ok(0)) && klog::console_contains("Uptime: ");
+    // The bee: a braille fragment mid-art - the wing row's glyphs,
+    // printed through the color codes untouched. The fourth glyph is
+    // U+2852 (dots 1,3,7): the escape arithmetic cost one run to
+    // learn - U+28D2 is a different bee.
+    fetch && alias && klog::console_contains("\u{28bc}\u{28ff}\u{28ff}\u{2852}")
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

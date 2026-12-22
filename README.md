@@ -34,6 +34,7 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
 - ktest: 67 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
 - UEFI и реальное железо: гибридный ISO грузится и через BIOS, и через UEFI (CI гоняет ktest через OVMF); `mkusb.sh` строит dd-able USB-образ для реальных машин - BIOS и UEFI, шелл по умолчанию, ktest в меню
+- Лицо системы: команда `fetch` (fastfetch-панель с пчелой-маскотом, uptime, памятью и живыми `storage:`-строками драйверов); баннера при загрузке нет
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
