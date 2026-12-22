@@ -47,7 +47,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 60] = [
+const CHECKS: [Check; 61] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -107,6 +107,7 @@ const CHECKS: [Check; 60] = [
     ("net-busybox-wget", check_net_busybox_wget),
     ("ipc-roundtrip", check_ipc_roundtrip),
     ("ipc-rights", check_ipc_rights),
+    ("net-ray-position", check_net_ray_position),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -1141,18 +1142,27 @@ fn check_procfs_status(_info: &BootInfo) -> bool {
 /// SIGTERM lands, `wait` collects the death, and the shell maps the
 /// signal to 128+15 - the encoding every script checks for.
 fn check_signal_kill_term(_info: &BootInfo) -> bool {
-    matches!(
+    let ok = matches!(
         run_busybox("yes >/tmp/yes.out & p=$!; kill $p; wait $p; echo died=$?"),
         Ok(0)
-    ) && klog::console_contains("died=143")
+    ) && klog::console_contains("died=143");
+    // The scratch file is test garbage: hand its node and buffer back
+    // before the closing no-leak check compares.
+    let _ = vfs::unlink("/tmp/yes.out");
+    ok
 }
 
 /// Same death, SIGKILL: pierces every mask, reports 128+9.
 fn check_signal_kill_nine(_info: &BootInfo) -> bool {
-    matches!(
-        run_busybox("yes >/tmp/yes.out & p=$!; kill -9 $p; wait $p; echo died=$?"),
+    // The discard file is this check's own scratch - /dev/null is a
+    // plain ramfs file here and `yes` would fill it - and it goes
+    // home with the check, the closing no-leak check watching.
+    let ok = matches!(
+        run_busybox("yes >/tmp/yes9.out & p=$!; kill -9 $p; wait $p; echo died=$?"),
         Ok(0)
-    ) && klog::console_contains("died=137")
+    ) && klog::console_contains("died=137");
+    let _ = vfs::unlink("/tmp/yes9.out");
+    ok
 }
 
 /// The fault path: the static test binary with `segv` as argv[1]
@@ -1413,18 +1423,50 @@ fn check_ipc_rights(_info: &BootInfo) -> bool {
     joined && owner_ok && IPC_FOREIGN_REFUSED.load(Ordering::Relaxed)
 }
 
+/// The phase's thesis as a check: the position the build flag chose,
+/// the facade's routing and the netd binary on the ramfs all agree.
+/// The net checks above are the functional half - in the off-frame
+/// position every one of them rode the IPC channels.
+fn check_net_ray_position(_info: &BootInfo) -> bool {
+    let expected = if cfg!(net_offframe) {
+        Placement::OffFrame
+    } else {
+        Placement::InFrame
+    };
+    let netd_rides_ramfs = vfs::read_file("/bin/netd").is_some();
+    expected == net::placement()
+        && netd_rides_ramfs
+        && Ray::Network.default_placement() == Placement::OffFrame
+        && Ray::Memory.default_placement() == Placement::InFrame
+}
+
 fn check_sched_no_leak(_info: &BootInfo) -> bool {
     // Every spawned thread joined and every stack swept: the heap is
-    // back at its boot baseline and the frame allocator untouched by
-    // phase 3.
-    heap_at_baseline()
-        && matches!(
-            (
-                pmem::baseline_free(),
-                pmem::with_pmm(|bitmap, _, _| bitmap.free_count())
-            ),
-            (Some(baseline), Some(free)) if free == baseline
-        )
+    // back at its boot baseline and the frame allocator untouched.
+    // A failure journals the actuals - the delta is the diagnosis.
+    let heap_ok = heap_at_baseline();
+    let frames_ok = matches!(
+        (
+            pmem::baseline_free(),
+            pmem::with_pmm(|bitmap, _, _| bitmap.free_count())
+        ),
+        (Some(baseline), Some(free)) if free == baseline
+    );
+    if !heap_ok && let (Some(used), Some(allocated)) = (vmem::heap_used(), vmem::heap_allocated()) {
+        klog!(
+            "[ktest] heap drift: used {used}/{:?}, allocated {allocated}/{:?}",
+            HEAP_BASE_USED.load(Ordering::Relaxed) as usize,
+            HEAP_BASE_ALLOCATED.load(Ordering::Relaxed) as usize
+        );
+    }
+    if !frames_ok {
+        let free = pmem::with_pmm(|bitmap, _, _| bitmap.free_count());
+        klog!(
+            "[ktest] frame drift: free {free:?}, baseline {:?}",
+            pmem::baseline_free()
+        );
+    }
+    heap_ok && frames_ok
 }
 
 /// Runs every check and ends the machine with a deterministic status.
@@ -1447,9 +1489,17 @@ pub fn run(info: &BootInfo) -> ! {
     for (name, check) in CHECKS {
         if check(info) {
             passed += 1;
-            klog!("[ktest] PASS: {}", name);
+            klog!(
+                "[ktest] PASS: {} (heap {})",
+                name,
+                vmem::heap_used().unwrap_or(0)
+            );
         } else {
-            klog!("[ktest] FAIL: {}", name);
+            klog!(
+                "[ktest] FAIL: {} (heap {})",
+                name,
+                vmem::heap_used().unwrap_or(0)
+            );
         }
     }
     klog!("ktest: {}/{} PASS", passed, CHECKS.len());

@@ -2,66 +2,105 @@
 //!
 //! Roadmap phase 7. The stack itself moved to `nivis-core::netray` -
 //! one [`NetStack`], no statics, wire and time behind the [`NetHost`]
-//! trait. This shell is what stays position-specific:
+//! trait. This shell is what stays position-specific, and it carries
+//! the phase's thesis in its structure:
 //!
-//! - the kernel's own host: `sched` ticks, scheduler yields, the
-//!   virtio pair's frame I/O and the boot journal;
-//! - the stack value in a spinlock, claimed at boot before any
-//!   no-leak baseline the ktest compares;
-//! - the facade below: every operation the ABI layer and the ktest
-//!   call is a [`NetCall`] handed to [`perform`], the same
-//!   dispatcher the message transport will run inside `netd`.
-//!
-//! The facade's signatures are the phase 6 ones on purpose: the ABI
-//! layer routes sockets through it, and it cannot tell what position
-//! it is serving - that is the seam this phase is building.
+//! - the call surface is one set of [`NetCall`] values handed to one
+//!   dispatcher, [`perform`];
+//! - the transport is the `NIVIS_NET` build flag: `off` ships the ray
+//!   as the netd process and every call crosses the frame boundary as
+//!   a message on the IPC channels; `in` crystallizes the stack right
+//!   here, with a host over `sched` and the virtio pair;
+//! - the facade below keeps the phase 6 signatures, so the ABI layer
+//!   and the ktest route through it unchanged - they cannot tell what
+//!   position is serving them.
 
-use core::fmt::Arguments;
-
-use nivis_core::frame::sync::SpinLock;
-use nivis_core::netray::{self, NetCall, NetHost, NetReply, NetStack};
+use nivis_core::flake::Placement;
+use nivis_core::netray;
+use nivis_core::netray::{NetCall, NetReply};
 
 pub use nivis_core::netray::{Ipv4, Lease, Mac, NetError};
 
-/// The stack the in-frame position serves. `Some` from `init` on;
-/// claimed before the boot baseline, permanent after.
-static STACK: SpinLock<Option<NetStack>> = SpinLock::new(None);
-
-/// The kernel's host: what the stack asks of the in-frame position.
-struct KernelHost;
-
-impl NetHost for KernelHost {
-    fn ticks(&self) -> u64 {
-        crate::sched::ticks()
-    }
-
-    fn yield_now(&mut self) {
-        crate::sched::yield_now();
-    }
-
-    fn send_frame(&mut self, frame: &[u8]) -> Result<(), ()> {
-        nivis_core::frame::virtio_net_send(frame).map_err(|_| ())
-    }
-
-    fn recv_frame(&mut self, buf: &mut [u8]) -> Option<usize> {
-        nivis_core::frame::virtio_net_recv(buf)
-    }
-
-    fn log(&mut self, args: Arguments<'_>) {
-        crate::klog::print(args);
+/// The net ray's position, as this build spells it - the flag's
+/// mechanical form, the number the ktest checks against the policy.
+pub fn placement() -> Placement {
+    if cfg!(net_offframe) {
+        Placement::OffFrame
+    } else {
+        Placement::InFrame
     }
 }
 
-/// Runs one call through the direct transport: the stack in the
-/// kernel address space, the host a handful of direct calls. The
-/// message transport joins behind this seam with the IPC channels.
-fn transport_call(call: NetCall) -> NetReply {
-    let mut guard = STACK.lock();
-    let Some(stack) = guard.as_mut() else {
-        return NetReply::Err(NetError::NoCard);
-    };
-    netray::perform(stack, &mut KernelHost, call)
+/// The direct transport, in-frame only: the stack in the kernel
+/// address space, the host a handful of direct calls.
+#[cfg(not(net_offframe))]
+mod direct {
+    use core::fmt::Arguments;
+
+    use super::Mac;
+    use nivis_core::frame::sync::SpinLock;
+    use nivis_core::netray;
+    use nivis_core::netray::{NetCall, NetError, NetHost, NetReply, NetStack};
+
+    /// The stack the in-frame position serves. `Some` from `init` on;
+    /// claimed before the boot baseline, permanent after.
+    static STACK: SpinLock<Option<NetStack>> = SpinLock::new(None);
+
+    /// The kernel's host: what the stack asks of the in-frame position.
+    pub struct KernelHost;
+
+    impl NetHost for KernelHost {
+        fn ticks(&self) -> u64 {
+            crate::sched::ticks()
+        }
+
+        fn yield_now(&mut self) {
+            crate::sched::yield_now();
+        }
+
+        fn send_frame(&mut self, frame: &[u8]) -> Result<(), ()> {
+            nivis_core::frame::virtio_net_send(frame).map_err(|_| ())
+        }
+
+        fn recv_frame(&mut self, buf: &mut [u8]) -> Option<usize> {
+            nivis_core::frame::virtio_net_recv(buf)
+        }
+
+        fn log(&mut self, args: Arguments<'_>) {
+            crate::klog::print(args);
+        }
+    }
+
+    /// Records the probed card's MAC and cuts the stack - the socket
+    /// slab regions inside it are permanent kernel state, claimed
+    /// before any baseline.
+    pub fn init(mac: Option<[u8; 6]>) {
+        *STACK.lock() = Some(NetStack::new(mac.map(Mac)));
+    }
+
+    /// Runs one call through the direct transport.
+    pub fn transport_call(call: NetCall) -> NetReply {
+        let mut guard = STACK.lock();
+        let Some(stack) = guard.as_mut() else {
+            return NetReply::Err(NetError::NoCard);
+        };
+        netray::perform(stack, &mut KernelHost, call)
+    }
 }
+
+/// Off-frame, the kernel hosts no stack - netd does, on its own heap.
+/// The init call stays for the boot sequence's symmetry.
+#[cfg(net_offframe)]
+mod direct {
+    pub fn init(_mac: Option<[u8; 6]>) {}
+}
+
+pub use direct::init;
+
+#[cfg(net_offframe)]
+use crate::ipc::net_call as transport_call;
+#[cfg(not(net_offframe))]
+use direct::transport_call;
 
 /// The tick deadline the callers speak in, as the milliseconds the
 /// call interface carries. Round up: a deadline at the next tick is
@@ -70,15 +109,6 @@ fn deadline_ms(deadline: u64) -> u64 {
     let tick_hz = netray::TICK_HZ;
     let left = deadline.saturating_sub(crate::sched::ticks());
     (left * 1000).div_ceil(tick_hz)
-}
-
-// ---- boot ----
-
-/// Records the probed card's MAC and cuts the stack - the socket
-/// slab regions inside it are permanent kernel state, claimed before
-/// any baseline.
-pub fn init(mac: Option<[u8; 6]>) {
-    *STACK.lock() = Some(NetStack::new(mac.map(Mac)));
 }
 
 // ---- the checks' half: DHCP, ARP, ping ----

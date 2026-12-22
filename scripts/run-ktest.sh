@@ -15,9 +15,12 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT"
 
 PORT=8360
+# The position under test: off (netd, the shipped policy) or in
+# (crystallized). The same checks must pass in both.
+NET=${NET:-off}
 
-echo "== kernel =="
-cargo build --release --target x86_64-unknown-none
+echo "== kernel (net ray: $NET) =="
+NIVIS_NET=$NET cargo build --release --target x86_64-unknown-none
 
 echo "== iso =="
 ./scripts/get-limine.sh >/dev/null

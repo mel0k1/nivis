@@ -13,6 +13,9 @@
 
 #![no_std]
 #![no_main]
+// The position flag is cargo-emitted by the build step, not known to
+// rustc's built-in cfg list.
+#![allow(unexpected_cfgs)]
 
 extern crate alloc;
 
@@ -64,6 +67,10 @@ use nivis_core::{
 unsafe extern "C" {
     static __kernel_virt_end: u8;
 }
+
+/// The net ray process, built by the build step and embedded here:
+/// when the flag puts the ray off-frame, this image becomes netd.
+static NETD_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/netd.elf"));
 
 #[used]
 #[unsafe(link_section = ".limine_requests_start")]
@@ -246,6 +253,9 @@ extern "C" fn _start() -> ! {
     for module in modules {
         root.import(module.path(), module.data());
     }
+    // The net ray process rides the ramfs in both positions: in-frame
+    // it sleeps unused, off-frame the spawner below loads it.
+    root.import("/bin/netd", NETD_ELF);
     populate_link_farm(&root);
 
     banner::print_serial(&info);
@@ -258,6 +268,17 @@ extern "C" fn _start() -> ! {
     syscall::install();
     sched::start_timer();
 
+    // The net ray takes its position from the build flag. Off-frame,
+    // netd joins the rotation now: four channels with rights, the
+    // embedded image, the card's MAC in argv - and the ktest's net
+    // checks route through the IPC channels from here on.
+    spawn_netd();
+
+    // The netd process is a permanent boot resident: its address
+    // space, kernel stack and registry entry belong to the baseline
+    // the no-leak checks compare, the way the boot shell's do.
+    pmem::refresh_baseline();
+
     if info.cmdline.contains("ktest") {
         ktest::run(&info);
     }
@@ -265,6 +286,68 @@ extern "C" fn _start() -> ! {
     spawn_shell();
     klog!("boot complete, shell running");
     sched::run_idle()
+}
+
+#[cfg(not(net_offframe))]
+fn spawn_netd() {
+    klog!("net ray: in-frame, the stack crystallized into the kernel");
+}
+
+#[cfg(net_offframe)]
+fn spawn_netd() {
+    use nivis_core::flake::{Placement, Ray};
+    use nivis_core::frame::virtio_net_mac;
+
+    let placement = net::placement();
+    if placement == Placement::InFrame {
+        klog!("net ray: in-frame, the stack crystallized into the kernel");
+        return;
+    }
+    if Ray::Network.default_placement() != Placement::OffFrame {
+        // The policy table and the flag disagree - boot stops here
+        // loudly rather than route calls into a contradiction.
+        panic!("net ray: the build flag contradicts the flake policy");
+    }
+    let Some(mac) = virtio_net_mac() else {
+        klog!("netd: no card probed, the net ray idles without a lease");
+        return;
+    };
+    let id = sched::reserve_task_id();
+    let (calls, replies, pkt_in, pkt_out) = ipc::init_net_channels(id);
+    let mac_arg = format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    );
+    let argv = alloc::vec![
+        alloc::string::ToString::to_string("netd"),
+        calls.to_string(),
+        replies.to_string(),
+        pkt_in.to_string(),
+        pkt_out.to_string(),
+        mac_arg,
+    ];
+    let image = match user::load_elf_argv("netd", NETD_ELF, &argv) {
+        Ok(image) => image,
+        Err(err) => {
+            klog!("netd: loader refused the image: {err:?}");
+            return;
+        }
+    };
+    proc::create(id, image.brk, image.mmap_top, argv);
+    let _ = sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "netd",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    );
+    klog!(
+        "net ray: off-frame, netd pid {} on channels {calls}/{replies}/{pkt_in}/{pkt_out}",
+        id
+    );
 }
 
 /// The applet link farm: busybox finds its tools through PATH lookups,
