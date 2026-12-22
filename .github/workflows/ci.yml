@@ -61,17 +61,28 @@ jobs:
       - name: Clippy (kernel)
         run: cargo clippy -p nivis-kernel --target x86_64-unknown-none -- -D warnings
 
-      - name: Boot in QEMU (ktest)
+      - name: Boot in QEMU (ktest, off-frame)
         # run-ktest.sh builds the ISO and both disks, starts the HTTP
         # server the wget check dials, runs QEMU with the virtio pair
         # and exits with QEMU's status: 33 green, 35 red. The non-zero
         # exit must be caught explicitly, bash -e is in effect.
+        # Phase 7 runs the ktest in BOTH positions: the default off
+        # frame (netd) here, the crystallized one below - the same
+        # checks must pass in both.
         run: |
           ./scripts/run-ktest.sh || status=$?
           cat build/ktest-serial.log
           test "${status:-1}" -eq 33
           # The count itself is pinned in the CHECKS table; the CI
           # gate is "every registered check passed": the N/N shape.
+          grep -qE "ktest: [0-9]+/[0-9]+ PASS" build/ktest-serial.log
+          ! grep -q "FAIL:" build/ktest-serial.log
+
+      - name: Boot in QEMU (ktest, in-frame)
+        run: |
+          NET=in ./scripts/run-ktest.sh || status=$?
+          grep -E "PASS|FAIL" build/ktest-serial.log | tail -20
+          test "${status:-1}" -eq 33
           grep -qE "ktest: [0-9]+/[0-9]+ PASS" build/ktest-serial.log
           ! grep -q "FAIL:" build/ktest-serial.log
 
