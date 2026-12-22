@@ -248,6 +248,9 @@ fn bootinfo_bytes() -> Vec<u8> {
         let model = nivis_core::frame::nvme_model().unwrap_or_default();
         text.push_str(&format!("storage: nvme '{model}' {sectors} sectors\n"));
     }
+    if let Some(sectors) = nivis_core::frame::ahci_sectors() {
+        text.push_str(&format!("storage: ahci {sectors} sectors\n"));
+    }
     text.into_bytes()
 }
 

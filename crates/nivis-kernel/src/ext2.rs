@@ -34,7 +34,10 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nivis_core::frame::{AtaError, NvmeError, VirtioError, ata_read_sectors, virtio_blk_read};
+use nivis_core::frame::{
+    AhciError, AtaError, NvmeError, VirtioError, ahci_read_sectors, ata_read_sectors,
+    virtio_blk_read,
+};
 
 use crate::vfs::{DT_UNKNOWN, FileSystem, FileType, VfsError, VfsNode, dirent_type, write_dirent};
 
@@ -50,6 +53,9 @@ pub enum Backend {
     /// The probed NVMe controller, PRP reads through the HHDM. The
     /// backend real machines carry first - phase 10, part 2.
     Nvme,
+    /// The probed AHCI port, DMA through the command list - phase 10,
+    /// part 3.
+    Ahci,
 }
 
 /// Inode number of the root directory; ext2 fixes it.
@@ -448,7 +454,19 @@ impl Ext2Fs {
     /// the superblock and the group table, refuses anything the parser
     /// cannot read faithfully.
     pub fn mount() -> Result<Arc<Self>, VfsError> {
-        Self::mount_backend(Backend::Ata)
+        // The real-hardware order: NVMe, then AHCI, then ATA, then
+        // virtio - the first backend whose driver probed a disk mounts.
+        // The fixture content is identical across disks, so the checks
+        // ride whichever backend carries the boot.
+        if nivis_core::frame::nvme_sectors().is_some() {
+            Self::mount_backend(Backend::Nvme)
+        } else if nivis_core::frame::ahci_sectors().is_some() {
+            Self::mount_backend(Backend::Ahci)
+        } else if nivis_core::frame::ata_drive().is_some() {
+            Self::mount_backend(Backend::Ata)
+        } else {
+            Self::mount_backend(Backend::VirtioBlk)
+        }
     }
 
     /// Mounts from a chosen backend - the virtio disk the phase 6
@@ -648,6 +666,11 @@ fn read_bytes(offset: u64, bytes: usize, backend: Backend) -> Result<Vec<u8>, Vf
             Backend::Nvme => match nivis_core::frame::nvme_read_sectors(lba, sectors, &mut raw) {
                 Ok(()) => Ok(()),
                 Err(NvmeError::NoDevice) => Err(VfsError::NotFound),
+                Err(_) => Err(VfsError::Io),
+            },
+            Backend::Ahci => match ahci_read_sectors(lba, sectors, &mut raw) {
+                Ok(()) => Ok(()),
+                Err(AhciError::NoDevice) => Err(VfsError::NotFound),
                 Err(_) => Err(VfsError::Io),
             },
             Backend::VirtioBlk => match virtio_blk_read(lba, sectors, &mut raw) {

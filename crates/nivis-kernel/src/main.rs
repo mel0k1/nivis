@@ -61,8 +61,9 @@ use limine::{
 use nivis_core::{
     VERSION,
     frame::{
-        ChannelMask, NVME_DMA_FRAMES, Screen, Serial, ata_drive, ata_probe, enable_sse, gdt,
-        nvme_init, nvme_probe_bar, nvme_sectors, syscall, virtio,
+        AHCI_DMA_FRAMES, ChannelMask, NVME_DMA_FRAMES, Screen, Serial, ahci_init, ahci_probe_bar,
+        ahci_sectors, ata_drive, ata_probe, enable_sse, gdt, nvme_init, nvme_probe_bar,
+        nvme_sectors, syscall, virtio,
     },
 };
 
@@ -291,6 +292,44 @@ extern "C" fn _start() -> ! {
                 nvme_sectors().unwrap_or(0)
             ),
             Err(err) => klog!("nvme: bring-up refused: {err:?}"),
+        }
+    }
+
+    // The AHCI HBA (phase 10, part 3): the SATA controller desktop
+    // boards carry. Same contract as the NVMe block - DMA frames as
+    // permanent boot setup, the BAR mapped into slot 510 past the
+    // heap, uncached, one page for the 4 KiB register set.
+    const AHCI_MMIO_BASE: u64 = 0xffffff0900000000;
+    let ahci_base = pmem::alloc_contiguous(AHCI_DMA_FRAMES);
+    let ahci_bar_phys = ahci_probe_bar();
+    if let (Some(base), Some(bar_phys)) = (ahci_base, ahci_bar_phys) {
+        let mapped = vmem::with_mapper(|mapper| {
+            let virt = AHCI_MMIO_BASE;
+            let rights = nivis_core::mm::Flags::WRITABLE.union(nivis_core::mm::Flags::NO_CACHE);
+            mapper
+                .map_frame(
+                    nivis_core::frame::VirtAddr::new(virt),
+                    bar_phys / nivis_core::mm::FRAME_SIZE,
+                    rights,
+                )
+                .map_err(|_| ())?;
+            Ok::<(), ()>(())
+        });
+        let mut ahci_frames = [0u64; AHCI_DMA_FRAMES as usize];
+        for (index, slot) in ahci_frames.iter_mut().enumerate() {
+            *slot = (base + index as u64) * nivis_core::mm::FRAME_SIZE;
+        }
+        let outcome = mapped
+            .ok_or(nivis_core::frame::AhciError::BadRegisters)
+            .and_then(|_| {
+                // Safety: the frames are kernel-reserved pages, HHDM-mapped
+                // - the DMA contract the virtio and NVMe boots carry too.
+                // The BAR page is mapped above, uncached.
+                unsafe { ahci_init(&ahci_frames, info.hhdm_offset, AHCI_MMIO_BASE) }
+            });
+        match outcome {
+            Ok(name) => klog!("ahci: {} - {} sectors", name, ahci_sectors().unwrap_or(0)),
+            Err(err) => klog!("ahci: bring-up refused: {err:?}"),
         }
     }
 

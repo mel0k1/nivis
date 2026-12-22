@@ -17,6 +17,7 @@
 //! and the `syscall` entry (`syscall`).
 
 mod addr;
+mod ahci;
 mod ata;
 mod cpu;
 mod fbcon;
@@ -34,6 +35,11 @@ pub mod syscall;
 pub mod virtio;
 
 pub use addr::{phys_to_virt, PhysAddr, VirtAddr};
+pub use ahci::{
+    init as ahci_init, probe_bar as ahci_probe_bar, read_sectors as ahci_read_sectors,
+    sectors as ahci_sectors, write_sectors as ahci_write_sectors, AhciError,
+    DMA_FRAMES as AHCI_DMA_FRAMES,
+};
 pub use ata::{
     drive as ata_drive, probe as ata_probe, read_sectors as ata_read_sectors, AtaError, DriveInfo,
 };

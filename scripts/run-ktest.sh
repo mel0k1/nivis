@@ -38,6 +38,7 @@ echo "== disks =="
 ./scripts/mkext2.sh
 cp build/ext2.img build/ext2-virtio.img
 cp build/ext2.img build/ext2-nvme.img
+cp build/ext2.img build/ext2-ahci.img
 
 echo "== http server (motd for the wget check) =="
 mkdir -p build/ktest-www
@@ -73,6 +74,10 @@ qemu-system-x86_64 -M pc -m 1G ${QEMU_BIOS_DIRS:-} $FW_ARGS \
     -device virtio-blk-pci,drive=dv0 \
     -drive if=none,id=nv0,file=build/ext2-nvme.img,format=raw \
     -device nvme,drive=nv0,serial=nivis01 \
+    -device ich9-ahci,id=ahci \
+    -drive if=none,id=ah0,file=build/ext2-ahci.img,format=raw \
+    -device ide-hd,drive=ah0,bus=ahci.0 \
+    -trace enable=ahci* -trace enable=ide_* \
     -netdev user,id=n0 \
     -device virtio-net-pci,netdev=n0 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
