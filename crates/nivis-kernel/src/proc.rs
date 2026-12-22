@@ -73,6 +73,17 @@ pub struct Proc {
     /// through `cmdline` and `status`. Empty until the first `execve`
     /// for tasks spawned without one.
     pub argv: Vec<String>,
+    /// The namespace triplet: pid numbering, hostname, mount overlay.
+    /// Inherited by `fork`; `clone` with the `NEW*` flags swaps the
+    /// flagged dimensions for fresh ones (`ns::fork_namespaces`).
+    pub ns: Arc<crate::ns::Namespaces>,
+    /// The chroot jail: canonical prefix every resolved path wears.
+    /// Empty for processes at the boot's root. `..` cannot climb out -
+    /// the canonicalizer lands at the jail root, not the real one.
+    pub root: String,
+    /// The address-space ceiling in bytes, `RLIMIT_AS`. `u64::MAX`
+    /// means unbounded; growth past the limit answers with SIGKILL.
+    pub limit_as_bytes: u64,
 }
 
 /// Per-process state by scheduler task id.
@@ -101,6 +112,9 @@ pub fn create(id: u64, brk: u64, mmap_top: u64, argv: Vec<String>) {
             blocked: 0,
             pending: 0,
             argv,
+            ns: crate::ns::root(),
+            root: String::new(),
+            limit_as_bytes: u64::MAX,
         },
     );
 }
@@ -112,10 +126,14 @@ pub fn create_cloned(id: u64, proc: Proc) {
     procs.insert(id, proc);
 }
 
-/// Removes the entry of a dead process.
+/// Removes the entry of a dead process, taking it out of its pid
+/// namespace's numbering on the way - the `/proc` listing and every
+/// local-pid lookup stop seeing it the moment it dies.
 pub fn release(id: u64) {
     let mut procs = PROCS.lock();
-    procs.remove(&id);
+    if let Some(entry) = procs.remove(&id) {
+        entry.ns.pid.unregister(id);
+    }
 }
 
 /// The entry cloned out of the table, `fork`'s starting point and the
@@ -124,6 +142,25 @@ pub fn release(id: u64) {
 /// threads own no entry and stay out of `kill`'s reach.
 pub fn snapshot(id: u64) -> Option<Proc> {
     PROCS.lock().get(&id).cloned()
+}
+
+/// The task's namespace triplet, cloned out of its entry.
+pub fn ns_of(id: u64) -> Option<Arc<crate::ns::Namespaces>> {
+    with(id, |p| p.ns.clone())
+}
+
+/// Every live process as the calling task's pid namespace spells it:
+/// `(global, local)` pairs, local ascending - the `/proc` root's raw
+/// material. Kernel threads see an empty listing, as before.
+pub fn ids_in_current_ns() -> Vec<(u64, u64)> {
+    let Some(ns) = ns_of(crate::sched::current_id()) else {
+        return Vec::new();
+    };
+    if ns.pid.is_root() {
+        ids().into_iter().map(|global| (global, global)).collect()
+    } else {
+        ns.pid.members()
+    }
 }
 
 /// Every process id, ascending - the procfs root's directory listing.
@@ -182,10 +219,14 @@ mod tests {
             fds: vec_of_console(),
             cwd: String::new(),
             brk: 0,
+            brk_floor: 0,
             mmap_top: 0,
             blocked: 0,
             pending: 0,
             argv: Vec::new(),
+            ns: crate::ns::root(),
+            root: String::new(),
+            limit_as_bytes: u64::MAX,
         };
         assert_eq!(next_fd(&proc), Some(3));
         proc.fds.push(None);

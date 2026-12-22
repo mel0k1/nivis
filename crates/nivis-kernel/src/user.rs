@@ -43,6 +43,8 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use nivis_core::frame::sync::SpinLock;
+
 use nivis_core::frame::idt;
 use nivis_core::frame::{PhysAddr, VirtAddr, phys_slice, phys_slice_mut};
 use nivis_core::mm::paging::{Flags, Mapper};
@@ -106,6 +108,44 @@ pub enum UserError {
 
 /// The HHDM offset, captured once at boot for every later table walk.
 static USER_HHDM: AtomicU64 = AtomicU64::new(0);
+
+/// The frame ledger: live user frames per address space, the memory
+/// ray's raw material for `RLIMIT_AS`. Every `alloc_frame` charges
+/// the space it serves, every release uncharges; the ledger's key is
+/// the space's own PML4 frame, so `exec` (a fresh space) starts a
+/// fresh count and the limit rides the process registry separately.
+/// The page-table frames the mapper cuts on demand are not charged -
+/// a handful per space, a known optimism in the wall, not a hole in
+/// the release walk, which frees whatever the tables grew.
+static SPACE_FRAMES: SpinLock<BTreeMap<u64, u64>> = SpinLock::new(BTreeMap::new());
+
+/// Grows the ledger's map once, before any ktest heap baseline - the
+/// registry warm-up pattern.
+pub fn warm_up() {
+    SPACE_FRAMES.lock().insert(u64::MAX, 1);
+    SPACE_FRAMES.lock().remove(&u64::MAX);
+}
+
+/// Live frames charged to an address space - the enforcement check's
+/// numerator. A space never seen allocates is zero.
+pub fn frames_of(space: u64) -> u64 {
+    SPACE_FRAMES.lock().get(&space).copied().unwrap_or(0)
+}
+
+/// Charges one more frame to `space` in the ledger.
+fn charge(space: u64) {
+    let mut ledger = SPACE_FRAMES.lock();
+    ledger.entry(space).and_modify(|n| *n += 1).or_insert(1);
+}
+
+/// Uncharges one frame from `space`'s ledger entry; a missing entry
+/// never blocks a release - the frame goes home regardless.
+pub(crate) fn uncharge(space: u64) {
+    let mut ledger = SPACE_FRAMES.lock();
+    if let Some(n) = ledger.get_mut(&space) {
+        *n = n.saturating_sub(1);
+    }
+}
 
 /// Captures the boot facts the user ray needs. Called after `vmem::init`.
 pub fn init(hhdm_offset: u64) {
@@ -244,7 +284,7 @@ fn load_into(
     let mut mapper = Mapper::at_root(&mut backend, space);
     let stack_base = USER_STACK_TOP - USER_STACK_BYTES;
     for page in 0..USER_STACK_BYTES / FRAME_SIZE {
-        let frame = alloc_frame()?;
+        let frame = alloc_frame(space)?;
         mapper
             .map_frame(
                 VirtAddr::new(stack_base + page * FRAME_SIZE),
@@ -519,7 +559,7 @@ fn map_segments(
         if !executable {
             flags = flags.union(Flags::NO_EXECUTE);
         }
-        let frame = alloc_frame()?;
+        let frame = alloc_frame(space)?;
         mapper
             .map_frame(VirtAddr::new(page), frame, flags)
             .map_err(|_| UserError::OutOfFrames)?;
@@ -712,7 +752,13 @@ fn le_u64(bytes: &[u8], off: usize) -> u64 {
 
 /// A fresh lower half under a cloned kernel upper half.
 fn new_address_space(hhdm: u64) -> Result<u64, UserError> {
-    let space = alloc_frame()?;
+    // The root table is the space's identity, so the ledger key comes
+    // into being with the allocation: raw frame, then charged to
+    // itself.
+    let space = pmem::with_pmm(|bitmap, _, _| bitmap.alloc_frame())
+        .unwrap_or(Err(PmmError::OutOfFrames))
+        .map_err(|_| UserError::OutOfFrames)?;
+    charge(space);
     let kernel = vmem::kernel_pml4().ok_or(UserError::InvalidImage)?;
     {
         let root = phys_slice_mut::<u64>(addr_of_frame(space), 512, hhdm)
@@ -738,7 +784,7 @@ pub fn clone_space(src: u64) -> Result<u64, UserError> {
     let dst = new_address_space(hhdm)?;
     let mut backend = checked_backend();
     let mut mapper = Mapper::at_root(&mut backend, dst);
-    match clone_table_below(src, 0, 0, &mut mapper, hhdm) {
+    match clone_table_below(src, 0, 0, &mut mapper, hhdm, dst) {
         Ok(()) => Ok(dst),
         Err(_) => {
             release_space(dst);
@@ -758,6 +804,7 @@ fn clone_table_below(
     base: u64,
     mapper: &mut Mapper<'_>,
     hhdm: u64,
+    dst: u64,
 ) -> Result<(), UserError> {
     let table = phys_slice::<u64>(addr_of_frame(src_frame), 512, hhdm)
         .map_err(|_| UserError::InvalidImage)?;
@@ -773,7 +820,7 @@ fn clone_table_below(
         let child_base = base | ((index as u64) << (39 - 9 * level as u64));
         if level < 3 {
             let next = entry & 0x000f_ffff_ffff_f000;
-            clone_table_below(next / FRAME_SIZE, level + 1, child_base, mapper, hhdm)?;
+            clone_table_below(next / FRAME_SIZE, level + 1, child_base, mapper, hhdm, dst)?;
             continue;
         }
         // Leaf page: fresh frame, same rights, byte-for-byte copy.
@@ -785,7 +832,9 @@ fn clone_table_below(
             flags = flags.union(Flags::NO_EXECUTE);
         }
         let src_phys = entry & 0x000f_ffff_ffff_f000;
-        let new = alloc_frame()?;
+        // The child's page: charged to the child's fresh space, the
+        // ledger rule that makes the fork's memory the child's own.
+        let new = alloc_frame(dst)?;
         mapper
             .map_frame(VirtAddr::new(child_base), new, flags)
             .map_err(|_| UserError::OutOfFrames)?;
@@ -809,7 +858,10 @@ fn clone_table_below(
 pub fn release_space(space: u64) {
     let hhdm = hhdm_offset();
     free_table_below(space, 0, hhdm);
-    free_frame(space);
+    free_frame_raw(space);
+    // The walk freed exactly what the ledger charged: the key leaves
+    // whole, so a recycled frame number starts from zero.
+    SPACE_FRAMES.lock().remove(&space);
     klog!("user: address space {} released", space);
 }
 
@@ -819,10 +871,11 @@ pub fn release_space(space: u64) {
 /// 1 the PDPT, 2 the PD, 3 the PT. Huge leaves - which this loader never
 /// creates but a hostile map could - stop the walk and free the leaf
 /// itself instead of descending into a data page.
-fn free_table_below(frame: u64, level: u8, hhdm: u64) {
+fn free_table_below(frame: u64, level: u8, hhdm: u64) -> u64 {
     let Ok(table) = phys_slice::<u64>(addr_of_frame(frame), 512, hhdm) else {
-        return;
+        return 0;
     };
+    let mut freed = 0u64;
     // The PML4's upper half points at the kernel's own tables: shared,
     // alive, never ours to free.
     let entries = if level == 0 { &table[0..256] } else { table };
@@ -833,23 +886,40 @@ fn free_table_below(frame: u64, level: u8, hhdm: u64) {
         let leaf_frame = entry & 0x000f_ffff_ffff_f000;
         if entry & (1 << 7) != 0 && (1..=2).contains(&level) {
             // A 1 GiB (PDPT) or 2 MiB (PD) leaf: one frame covers it all.
-            free_frame(leaf_frame / FRAME_SIZE);
+            free_frame_raw(leaf_frame / FRAME_SIZE);
+            freed += 1;
             continue;
         }
         if level < 3 {
-            free_table_below(leaf_frame / FRAME_SIZE, level + 1, hhdm);
+            freed += free_table_below(leaf_frame / FRAME_SIZE, level + 1, hhdm);
         }
-        free_frame(leaf_frame / FRAME_SIZE);
+        free_frame_raw(leaf_frame / FRAME_SIZE);
+        freed += 1;
     }
+    freed
 }
 
-pub(crate) fn alloc_frame() -> Result<u64, UserError> {
-    pmem::with_pmm(|bitmap, _, _| bitmap.alloc_frame())
+/// One frame, charged to `space` in the ledger. Every allocation a
+/// process's memory grows by rides here - loader, brk, mmap, fork
+/// clone - so the ledger is the whole truth about an address space.
+pub(crate) fn alloc_frame(space: u64) -> Result<u64, UserError> {
+    let frame = pmem::with_pmm(|bitmap, _, _| bitmap.alloc_frame())
         .unwrap_or(Err(PmmError::OutOfFrames))
-        .map_err(|_| UserError::OutOfFrames)
+        .map_err(|_| UserError::OutOfFrames)?;
+    charge(space);
+    Ok(frame)
 }
 
-pub(crate) fn free_frame(frame: u64) {
+/// One frame back, uncharged. For releases outside a whole-space
+/// walk: rollback paths and decommitting unmapped pages.
+pub(crate) fn free_frame(space: u64, frame: u64) {
+    let _ = pmem::with_pmm(|bitmap, _, _| bitmap.free_frame(frame));
+    uncharge(space);
+}
+
+/// One frame back with no ledger touch - the release walk's tool,
+/// which drops the whole key at the end instead.
+fn free_frame_raw(frame: u64) {
     let _ = pmem::with_pmm(|bitmap, _, _| bitmap.free_frame(frame));
 }
 

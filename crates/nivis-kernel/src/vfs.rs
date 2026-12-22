@@ -166,8 +166,11 @@ pub fn mounted(path: &str) -> Option<Arc<dyn FileSystem>> {
 ///
 /// Component-boundary matching keeps `tmp` from claiming `tmpx`; the
 /// longest key wins, and the root (`""`) covers everything that no
-/// deeper mount claims. `None` means no root is mounted - the window
-/// between kernel entry and `init`, unreachable to userland.
+/// deeper mount claims. The caller's mount namespace layers on top:
+/// an overlay mount reaching deeper than the base's best takes the
+/// path, so a container's `mount` lives and dies inside its wall.
+/// `None` means no root is mounted - the window between kernel entry
+/// and `init`, unreachable to userland.
 fn dispatch(path: &str) -> Option<(Arc<dyn FileSystem>, String)> {
     let mounts = MOUNTS.lock();
     let mut best: Option<(&str, &Arc<dyn FileSystem>)> = None;
@@ -176,8 +179,14 @@ fn dispatch(path: &str) -> Option<(Arc<dyn FileSystem>, String)> {
             best = Some((mount.as_str(), fs));
         }
     }
-    let (mount, fs) = best?;
-    Some((fs.clone(), relative_to(mount, path)))
+    let over = crate::ns::current_mount_overlay().and_then(|mnt| mnt.covering(path));
+    let (mount, fs) = match (best, over) {
+        (Some((bm, _bf)), Some((om, of))) if om.len() > bm.len() => (om, of),
+        (Some((bm, bf)), _) => (bm.to_string(), bf.clone()),
+        (None, Some((om, of))) => (om, of),
+        (None, None) => return None,
+    };
+    Some((fs, relative_to(&mount, path)))
 }
 
 /// True when `mount` covers `path`: either it is the root, or the path
@@ -214,6 +223,31 @@ pub fn join(cwd: &str, path: &str) -> String {
         format!("{cwd}/{path}")
     };
     canonical(&joined)
+}
+
+/// [`join`] under a chroot jail: the resolved path always wears the
+/// root prefix, so no user path - absolute, relative, or a `..` walk -
+/// lands outside it. `..` lands at the jail's root, not the real one.
+/// Empty `root` (no jail) is the plain [`join`].
+pub fn join_root(root: &str, cwd: &str, path: &str) -> String {
+    let inner = join(cwd, path);
+    if root.is_empty() {
+        inner
+    } else {
+        join(root, &inner)
+    }
+}
+
+/// Canonical form exposed for the mount namespace's overlay keys -
+/// the same shape the base table's keys carry.
+pub fn canonical_path(path: &str) -> String {
+    canonical(&join("", path))
+}
+
+/// Component-boundary cover test, exposed for the mount overlay's
+/// longest-prefix match.
+pub fn covers_path(mount: &str, path: &str) -> bool {
+    covers(mount, path)
 }
 
 /// Directory entry types for `linux_dirent64` (`DT_*`): the on-disk
@@ -262,22 +296,35 @@ pub fn resolve(path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
     fs.lookup(&rel)
 }
 
-/// [`resolve`], with symlinks followed. Each hop re-enters the mount
-/// table, so an absolute link target crosses mounts the same way the
-/// path it came from did. A relative target resolves against the
-/// directory holding the link - the POSIX rule - so the libc symlink
-/// sitting next to its loader finds it without a leading slash. Two
-/// hops at most: the boot link farm is flat, longer chains are a bug,
-/// not a shape. (`..` in a target lands at the root, the same refusal
-/// the canonicalizer makes everywhere.)
-pub fn resolve_follow(path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
+/// [`resolve`], with symlinks followed under the caller's chroot root
+/// ("" for the boot's root). Each hop re-enters the mount table, so an
+/// absolute link target crosses mounts the same way the path it came
+/// from did - and an absolute target re-enters from the ROOT THE
+/// CALLER LIVES UNDER: inside a jail, `/` in a link target is the
+/// jail, the POSIX chroot rule the `/bin/* -> /bin/busybox` link farm
+/// leans on from inside a container. A relative target resolves
+/// against the directory holding the link - the POSIX rule - so the
+/// libc symlink sitting next to its loader finds it without a leading
+/// slash. Two hops at most: the boot link farm is flat, longer chains
+/// are a bug, not a shape. (`..` in a target lands at the root - the
+/// jail's root when there is one - the same refusal the
+/// canonicalizer makes everywhere.)
+pub fn resolve_follow(root: &str, path: &str) -> Result<Arc<dyn VfsNode>, VfsError> {
+    // The entry path arrives as the caller resolved it - already
+    // wearing the jail when there is one. Only the HOPS re-root:
+    // an absolute target re-enters at the caller's root, the
+    // chroot rule.
     let mut current = join("", path);
     let mut node = resolve(&current)?;
     for _ in 0..2 {
         let Some(target) = node.link_target() else {
             break;
         };
-        current = join(parent_of(&current), &target);
+        current = if target.starts_with('/') {
+            join_root(root, "", &target)
+        } else {
+            join(parent_of(&current), &target)
+        };
         node = resolve(&current)?;
     }
     Ok(node)
@@ -308,10 +355,18 @@ pub fn unlink(path: &str) -> Result<(), VfsError> {
     fs.unlink(&rel)
 }
 
+/// Creates a directory through the mount that owns its parent chain -
+/// the mount syscall's target check and the kernel's own jail setups.
+pub fn mkdir(path: &str) -> Result<(), VfsError> {
+    let full = join("", path);
+    let (fs, rel) = dispatch(&full).ok_or(VfsError::NotFound)?;
+    fs.mkdir(&rel)
+}
+
 /// Whole-file read by path, for kernel-side loads: boot binaries and
 /// the ktest's busybox. Symlinks are followed.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    let node = resolve_follow(path).ok()?;
+    let node = resolve_follow("", path).ok()?;
     node_bytes(node.as_ref())
 }
 

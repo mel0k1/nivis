@@ -32,6 +32,7 @@ mod ipc;
 mod klog;
 mod ktest;
 mod net;
+mod ns;
 mod panic;
 mod pmem;
 mod proc;
@@ -167,10 +168,16 @@ extern "C" fn _start() -> ! {
     // any test baseline to be skewed by them: the console transcript's
     // buffer and the process registry's node.
     klog::console_init();
+    // The root namespace first: every registry entry clones it.
+    ns::init();
     proc::warm_up();
     // The IPC channel table: one permanent node before any ktest
     // baseline, the way the process registry does.
     ipc::warm_up();
+    // The namespace tables and the frame ledger: their map nodes grow
+    // once here, before any ktest heap baseline.
+    ns::warm_up(|| ramfs::RamFs::new());
+    user::warm_up();
 
     // The block device: the ext2 backend (phase 5, part 2) reads the
     // primary IDE drive. Probed before any ktest baseline - the result

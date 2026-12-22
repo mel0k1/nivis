@@ -7,7 +7,11 @@
 //! ld.so it names, run straight off the disk - and by phase 5, part 4:
 //! procfs read through the real shell and signals delivered by default
 //! action, `kill` included - and by phase 6: the virtio pair, a DHCP
-//! lease, a ping and the busybox wget the network criterion asks for.
+//! lease, a ping and the busybox wget the network criterion asks for,
+//! then phase 7 adds the IPC ray's channels with rights and the net
+//! ray serving the same checks from ring 3 in the off-frame position,
+//! and phase 8 adds namespaces, chroot jails and the memory wall, the
+//! busybox container the isolation criterion asks for.
 //!
 //! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
 //! "ktest". The runner executes every registered check, reports green or
@@ -38,7 +42,7 @@ use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_
 
 use crate::banner::BootInfo;
 use crate::vfs::{self, FileType};
-use crate::{ext2, ipc, klog, net, pmem, proc, ramfs, sched, user, vmem};
+use crate::{ext2, ipc, klog, net, ns, pmem, proc, ramfs, sched, user, vmem};
 
 /// The first user program, built by the kernel crate's build step and
 /// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
@@ -47,7 +51,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 61] = [
+const CHECKS: [Check; 67] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -108,6 +112,12 @@ const CHECKS: [Check; 61] = [
     ("ipc-roundtrip", check_ipc_roundtrip),
     ("ipc-rights", check_ipc_rights),
     ("net-ray-position", check_net_ray_position),
+    ("ns-pid-identity", check_ns_pid),
+    ("ns-uts-hostname", check_ns_uts),
+    ("ns-mount-overlay", check_ns_mount),
+    ("chroot-jail", check_chroot_jail),
+    ("busybox-container", check_busybox_container),
+    ("mem-limit-kill", check_mem_limit),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -784,13 +794,13 @@ fn dirent_names(buf: &[u8]) -> Vec<&str> {
 /// ramfs ids or globals in sight. `/bin/sh` resolves to the very node
 /// its target names.
 fn check_vfs_resolve(_info: &BootInfo) -> bool {
-    let Ok(busybox) = vfs::resolve_follow("/bin/busybox") else {
+    let Ok(busybox) = vfs::resolve_follow("", "/bin/busybox") else {
         return false;
     };
     let Ok(etc) = vfs::resolve("/etc") else {
         return false;
     };
-    let Ok(shell) = vfs::resolve_follow("/bin/sh") else {
+    let Ok(shell) = vfs::resolve_follow("", "/bin/sh") else {
         return false;
     };
     busybox.kind() == FileType::File
@@ -1070,8 +1080,8 @@ fn check_ext2_libc_symlink(_info: &BootInfo) -> bool {
     let loader = vfs::read_file("/mnt/lib/ld-musl-x86_64.so.1");
     let libc = vfs::read_file("/mnt/lib/libc.musl-x86_64.so.1");
     let same_target = match (
-        vfs::resolve_follow("/mnt/lib/ld-musl-x86_64.so.1"),
-        vfs::resolve_follow("/mnt/lib/libc.musl-x86_64.so.1"),
+        vfs::resolve_follow("", "/mnt/lib/ld-musl-x86_64.so.1"),
+        vfs::resolve_follow("", "/mnt/lib/libc.musl-x86_64.so.1"),
     ) {
         (Ok(direct), Ok(via_link)) => {
             direct.kind() == FileType::File && direct.ino() == via_link.ino()
@@ -1143,7 +1153,9 @@ fn check_procfs_status(_info: &BootInfo) -> bool {
 /// signal to 128+15 - the encoding every script checks for.
 fn check_signal_kill_term(_info: &BootInfo) -> bool {
     let ok = matches!(
-        run_busybox("yes >/tmp/yes.out & p=$!; kill $p; wait $p; echo died=$?"),
+        run_busybox(
+            "yes >/tmp/yes.out & p=$!; while [ ! -s /tmp/yes.out ]; do :; done; kill $p; wait $p; echo died=$?"
+        ),
         Ok(0)
     ) && klog::console_contains("died=143");
     // The scratch file is test garbage: hand its node and buffer back
@@ -1154,11 +1166,18 @@ fn check_signal_kill_term(_info: &BootInfo) -> bool {
 
 /// Same death, SIGKILL: pierces every mask, reports 128+9.
 fn check_signal_kill_nine(_info: &BootInfo) -> bool {
-    // The discard file is this check's own scratch - /dev/null is a
-    // plain ramfs file here and `yes` would fill it - and it goes
-    // home with the check, the closing no-leak check watching.
+    // The kill waits for the victim to be past its exec and visibly
+    // writing: a SIGKILL that lands while the child is parked inside
+    // its exec would abandon the load mid-way - the interrupted
+    // continuation's locals leak, and the closing heap check would
+    // find them. Once the file is non-empty the victim is in its
+    // write loop, ring 3, between syscalls - a clean death. The
+    // scratch file goes home with the check, the closing no-leak
+    // check watching.
     let ok = matches!(
-        run_busybox("yes >/tmp/yes9.out & p=$!; kill -9 $p; wait $p; echo died=$?"),
+        run_busybox(
+            "yes >/tmp/yes9.out & p=$!; while [ ! -s /tmp/yes9.out ]; do :; done; kill -9 $p; wait $p; echo died=$?"
+        ),
         Ok(0)
     ) && klog::console_contains("died=137");
     let _ = vfs::unlink("/tmp/yes9.out");
@@ -1438,6 +1457,157 @@ fn check_net_ray_position(_info: &BootInfo) -> bool {
         && netd_rides_ramfs
         && Ray::Network.default_placement() == Placement::OffFrame
         && Ray::Memory.default_placement() == Placement::InFrame
+}
+
+// ---- phase 8: containers and isolation ----
+
+/// The jail the chroot checks run against: a private ramfs mounted at
+/// `/jail`, carrying its own busybox, its own applet link farm and an
+/// empty `/tmp` for the container's mount to land on. Absolute link
+/// targets on purpose - the chroot rule must keep them inside. Every
+/// byte goes home at unmount, the closing heap check watching.
+fn prepare_jail() -> bool {
+    let fs = ramfs::RamFs::new();
+    fs.create_symlink("/bin/sh", "/bin/busybox");
+    fs.create_symlink("/bin/touch", "/bin/busybox");
+    fs.create_symlink("/bin/hostname", "/bin/busybox");
+    fs.create_symlink("/bin/ls", "/bin/busybox");
+    if vfs::mount("/jail", fs).is_err() {
+        return false;
+    }
+    let Some(bytes) = vfs::read_file("/bin/busybox") else {
+        return false;
+    };
+    let Ok(node) = vfs::resolve_or_create("/jail/bin/busybox") else {
+        return false;
+    };
+    if node.write_at(0, &bytes).is_err() {
+        return false;
+    }
+    vfs::mkdir("/jail/tmp").is_ok()
+}
+
+/// Runs the embedded fixture with `argv[1]` as its mode, waits it out
+/// and answers whether it exited clean. The parent is the boot task,
+/// the wait4 shape every user check here uses.
+fn run_user_mode(mode: &'static str) -> bool {
+    let Ok(image) = user::load_elf_argv("hello", USER_ELF, &["hello", mode]) else {
+        klog!("[ktest] user elf refused by the loader");
+        return false;
+    };
+    let id = sched::reserve_task_id();
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        vec!["hello".into(), mode.into()],
+    );
+    if sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "hello",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    )
+    .is_err()
+    {
+        klog!("[ktest] user task refused by the scheduler");
+        return false;
+    }
+    matches!(sched::wait4(id as i64), Ok((_, 0, 0)))
+}
+
+/// A fresh pid namespace numbers its first member from 1 with a
+/// parent the namespace cannot see, and its second member from 2:
+/// `getpid`/`getppid` speak the local numbering, the wall holding.
+fn check_ns_pid(_info: &BootInfo) -> bool {
+    run_user_mode("ns-pid")
+        && klog::console_contains("nspid=1 ppid=0")
+        && klog::console_contains("grand nspid=2 ppid=1")
+}
+
+/// The uts wall: renamed inside, read back through `uname` - and the
+/// boot's own hostname untouched by any of it.
+fn check_ns_uts(_info: &BootInfo) -> bool {
+    run_user_mode("ns-uts")
+        && klog::console_contains("host=cell")
+        && ns::root().uts.hostname() == "nivis"
+}
+
+/// The mount wall: a tmpfs over `/tmp` inside the namespace, one file
+/// made on it - the file the root namespace's dispatch cannot see
+/// once the namespace and its overlay are gone.
+fn check_ns_mount(_info: &BootInfo) -> bool {
+    run_user_mode("ns-mount")
+        && klog::console_contains("tmp=inside")
+        && vfs::resolve("/tmp/inside").is_err()
+}
+
+/// The chroot jail: `/etc/motd` gone from view, the jail's own `sh`
+/// link resolving - and the absolute target kept inside by the chroot
+/// rule, while the boot's real motd still reads from the outside.
+fn check_chroot_jail(_info: &BootInfo) -> bool {
+    let jail_ready = prepare_jail();
+    let inside_ok = jail_ready && run_user_mode("jail");
+    let markers = inside_ok
+        && klog::console_contains("jail-no-motd")
+        && klog::console_contains("jail-bin-ok");
+    let outside_untouched = vfs::read_file("/etc/motd").is_some();
+    let _ = vfs::unmount("/jail");
+    jail_ready && markers && outside_untouched
+}
+
+/// The criterion, whole: a busybox shell inside a container built
+/// from all three NEW* flags at once. The child chroots, mounts its
+/// own tmpfs over `/tmp`, renames its uts namespace, and `exec`s the
+/// shell - which prints `pid=1`, the namespace's hostname, and the
+/// file its private tmpfs holds. The root namespace sees none of it:
+/// no `/tmp/in` in the base table, no hostname drift.
+fn check_busybox_container(_info: &BootInfo) -> bool {
+    let jail_ready = prepare_jail();
+    let ran = jail_ready && run_user_mode("container");
+    let markers = ran
+        && klog::console_contains("pid=1\ncell\nin\n")
+        && klog::console_contains("container parent: exit=0");
+    let walls_held = vfs::resolve("/tmp/in").is_err() && ns::root().uts.hostname() == "nivis";
+    let _ = vfs::unmount("/jail");
+    jail_ready && markers && walls_held
+}
+
+/// The memory wall: a one-megabyte `RLIMIT_AS`, then a break that
+/// keeps growing. The kernel answers the violation with SIGKILL -
+/// the wait word carries signal 9, the criterion's word.
+fn check_mem_limit(_info: &BootInfo) -> bool {
+    let Ok(image) = user::load_elf_argv("hello", USER_ELF, &["hello", "limit"]) else {
+        klog!("[ktest] user elf refused by the loader");
+        return false;
+    };
+    let id = sched::reserve_task_id();
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        vec!["hello".into(), "limit".into()],
+    );
+    if sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "hello",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    )
+    .is_err()
+    {
+        klog!("[ktest] user task refused by the scheduler");
+        return false;
+    }
+    matches!(sched::wait4(id as i64), Ok((_, _, 9)))
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {

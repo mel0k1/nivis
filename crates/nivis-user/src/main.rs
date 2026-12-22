@@ -11,10 +11,31 @@
 //! The entry is naked assembly on purpose: the System-V initial stack the
 //! loader builds opens on `argc`, and only a prologue-free `_start` can
 //! read it before the compiler moves `rsp`. The Rust main receives
-//! `argc` and the `argv[1]` pointer as plain arguments. The `segv` mode
-//! is the ktest's signal fixture: started with `segv` as argv[1], it
-//! stores to the never-mapped zero page, and the page fault the kernel
-//! takes must answer `SIGSEGV`, not a panic.
+//! `argc` and the `argv[1]` pointer as plain arguments, dispatching on
+//! the mode word:
+//!
+//! - `segv` - the ktest's signal fixture: one volatile store to the
+//!   never-mapped zero page, and the page fault must answer SIGSEGV.
+//! - `ns-pid` - clones a fresh pid namespace: the child comes out as
+//!   pid 1 with a parent the namespace cannot see (ppid 0), then forks
+//!   a member that comes out as pid 2.
+//! - `ns-uts` - clones a fresh uts namespace, renames it, and reads
+//!   the name back through `uname`.
+//! - `ns-mount` - clones a fresh mount namespace and mounts a tmpfs
+//!   over `/tmp`; the file it leaves there must not exist outside.
+//! - `jail` - chroots into `/jail` and proves the walls: the boot's
+//!   `/etc/motd` is gone, the jail's own busybox resolves.
+//! - `container` - the phase 8 criterion in one process: clone with
+//!   all three NEW* flags, chroot, chdir, mount a tmpfs, rename the
+//!   namespace, then `exec` busybox `sh` - whose output the ktest
+//!   matches against the console transcript.
+//! - `limit` - sets a tiny `RLIMIT_AS` and keeps growing the break:
+//!   the kernel must answer the violation with SIGKILL, the wait word
+//!   carrying signal 9.
+//!
+//! Everything here is raw syscalls on purpose: no libc stands between
+//! the fixture and the ABI, so a check that passes proves the kernel,
+//! not a library.
 
 #![no_std]
 #![no_main]
@@ -26,7 +47,37 @@ use core::panic::PanicInfo;
 
 // Linux x86-64 syscall numbers (nivis-abi::syscall::number, kernel side).
 const SYS_WRITE: u64 = 1;
+const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
+const SYS_BRK: u64 = 12;
+const SYS_UNAME: u64 = 63;
+const SYS_EXECVE: u64 = 59;
+const SYS_GETPID: u64 = 39;
+const SYS_GETPPID: u64 = 110;
+const SYS_FORK: u64 = 57;
+const SYS_CLONE: u64 = 56;
+const SYS_CHROOT: u64 = 161;
+const SYS_WAIT4: u64 = 61;
+const SYS_MOUNT: u64 = 165;
+const SYS_SETHOSTNAME: u64 = 170;
+const SYS_SETRLIMIT: u64 = 160;
+const SYS_CHDIR: u64 = 80;
 const SYS_EXIT: u64 = 60;
+
+// clone flag word (nivis-abi::syscall::clone_flag).
+const CLONE_SIGCHLD: u64 = 17;
+const CLONE_NEWNS: u64 = 0x0002_0000;
+const CLONE_NEWUTS: u64 = 0x0400_0000;
+const CLONE_NEWPID: u64 = 0x2000_0000;
+
+// open flags (nivis-abi::syscall::open_flags) and errno shapes.
+const O_WRONLY: u64 = 1;
+const O_CREAT: u64 = 0o100;
+const ENOENT: i64 = -2;
+
+// rlimit shape: RLIMIT_AS is resource 5, the struct is two u64.
+const RLIMIT_AS: u64 = 5;
+const LIMIT_BYTES: u64 = 1024 * 1024;
 
 // The naked entry: read the initial stack before anything can move rsp,
 // then hand the facts to Rust. `rsp` opens on argc; the argv pointers
@@ -60,14 +111,66 @@ fn syscall3(number: u64, arg1: u64, arg2: u64, arg3: u64) -> i64 {
     ret
 }
 
-/// Compares a NUL-terminated user string with `"segv"` without touching
-/// the heap: a byte loop the optimizer cannot fold away.
-fn arg_is_segv(ptr: u64) -> bool {
+/// Six arguments - the widest shape the modes below need (`mount`,
+/// `clone`, `wait4`).
+fn syscall6(
+    number: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+    arg6: u64,
+) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") number => ret,
+            in("rdi") arg1,
+            in("rsi") arg2,
+            in("rdx") arg3,
+            in("r10") arg4,
+            in("r8") arg5,
+            in("r9") arg6,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+    }
+    ret
+}
+
+/// Writes one slice to the console fd, the ktest's only window into
+/// what this binary did.
+fn say(bytes: &[u8]) {
+    let _ = syscall3(SYS_WRITE, 1, bytes.as_ptr() as u64, bytes.len() as u64);
+}
+
+/// Prints a decimal, no heap: two digits at a time is overkill here -
+/// every number the markers need is small enough to convert by hand.
+fn say_u64(mut value: u64) {
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    if value == 0 {
+        digits[at - 1] = b'0';
+        at -= 1;
+    }
+    while value > 0 {
+        at -= 1;
+        digits[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    say(&digits[at..]);
+}
+
+/// Compares a NUL-terminated user string with a fixed word without
+/// touching the heap: a byte loop the optimizer cannot fold away.
+fn arg_is(ptr: u64, word: &[u8]) -> bool {
     if ptr == 0 {
         return false;
     }
-    const WORD: &[u8; 5] = b"segv\0";
-    for (index, &expected) in WORD.iter().enumerate() {
+    for (index, &expected) in word.iter().enumerate() {
         let byte: u8;
         unsafe {
             asm!(
@@ -85,22 +188,305 @@ fn arg_is_segv(ptr: u64) -> bool {
     true
 }
 
-/// The Rust half of the entry: the greeting, the optional segv fixture,
-/// the preemptible spin, and the exit.
+/// Collects one child: the wait4 status word, decoded down to either
+/// the exit code or the killing signal, the two facts the checks read.
+fn wait_and_decode(pid: i64) -> (i64, i64) {
+    let mut status: i32 = 0;
+    let _ = syscall6(SYS_WAIT4, pid as u64, core::ptr::addr_of_mut!(status) as u64, 0, 0, 0, 0);
+    if status & 0x7f != 0 {
+        (127, (status & 0x7f) as i64)
+    } else {
+        (0, ((status >> 8) & 0xff) as i64)
+    }
+}
+
+// ---- the mode bodies ----
+
+/// `segv`: one volatile store to the never-mapped zero page. The page
+/// fault must answer SIGSEGV, not a panic; the parent's wait reads
+/// signal 11.
+fn mode_segv() -> ! {
+    unsafe {
+        let zero = 0u64 as *mut u64;
+        core::ptr::write_volatile(zero, 0xdead_beef);
+    }
+    say(b"segv: the store should have killed me\n");
+    syscall3(SYS_EXIT, 125, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `ns-pid`: the child of a NEWPID clone comes out as pid 1 with a
+/// parent the namespace cannot see, then forks a member that comes
+/// out as pid 2.
+fn mode_ns_pid() -> ! {
+    let child = syscall6(SYS_CLONE, CLONE_SIGCHLD | CLONE_NEWPID, 0, 0, 0, 0, 0);
+    if child == 0 {
+        say(b"nspid=");
+        say_u64(syscall3(SYS_GETPID, 0, 0, 0) as u64);
+        say(b" ppid=");
+        say_u64(syscall3(SYS_GETPPID, 0, 0, 0) as u64);
+        say(b"\n");
+        let grand = syscall3(SYS_FORK, 0, 0, 0);
+        if grand == 0 {
+            say(b"grand nspid=");
+            say_u64(syscall3(SYS_GETPID, 0, 0, 0) as u64);
+            say(b" ppid=");
+            say_u64(syscall3(SYS_GETPPID, 0, 0, 0) as u64);
+            say(b"\n");
+            syscall3(SYS_EXIT, 0, 0, 0);
+            unreachable!("exit never returns");
+        }
+        wait_and_decode(grand);
+        syscall3(SYS_EXIT, 0, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let (code, sig) = wait_and_decode(child);
+    say(b"ns-pid parent: exit=");
+    say_u64(code as u64);
+    say(b" sig=");
+    say_u64(sig as u64);
+    say(b"\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `ns-uts`: a fresh uts namespace, renamed, read back through
+/// `uname`'s nodename field - field one of six, 65 bytes each.
+fn mode_ns_uts() -> ! {
+    let child = syscall6(SYS_CLONE, CLONE_SIGCHLD | CLONE_NEWUTS, 0, 0, 0, 0, 0);
+    if child == 0 {
+        let name = b"cell\0";
+        let set = syscall3(SYS_SETHOSTNAME, name.as_ptr() as u64, 4, 0);
+        if set != 0 {
+            say(b"ns-uts: sethostname refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        let mut uts = [0u8; 6 * 65];
+        let _ = syscall3(SYS_UNAME, uts.as_mut_ptr() as u64, 0, 0);
+        let nodename = &uts[65..130];
+        let end = nodename
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(nodename.len());
+        say(b"host=");
+        say(&nodename[..end]);
+        say(b"\n");
+        syscall3(SYS_EXIT, 0, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let (code, _) = wait_and_decode(child);
+    say(b"ns-uts parent: exit=");
+    say_u64(code as u64);
+    say(b"\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `ns-mount`: a fresh mount namespace, a tmpfs over `/tmp`, one file
+/// created inside it - the file the outside world must not see.
+fn mode_ns_mount() -> ! {
+    let child = syscall6(SYS_CLONE, CLONE_SIGCHLD | CLONE_NEWNS, 0, 0, 0, 0, 0);
+    if child == 0 {
+        let src = b"none\0";
+        let tgt = b"/tmp\0";
+        let fstype = b"tmpfs\0";
+        let mounted = syscall6(
+            SYS_MOUNT,
+            src.as_ptr() as u64,
+            tgt.as_ptr() as u64,
+            fstype.as_ptr() as u64,
+            0,
+            0,
+            0,
+        );
+        if mounted != 0 {
+            say(b"ns-mount: mount refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        let path = b"/tmp/inside\0";
+        let fd = syscall3(SYS_OPEN, path.as_ptr() as u64, O_CREAT | O_WRONLY, 0o644);
+        if fd < 0 {
+            say(b"ns-mount: create refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        let body = b"in";
+        let _ = syscall3(SYS_WRITE, fd as u64, body.as_ptr() as u64, body.len() as u64);
+        let _ = syscall3(SYS_CLOSE, fd as u64, 0, 0);
+        say(b"tmp=inside\n");
+        syscall3(SYS_EXIT, 0, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let (code, _) = wait_and_decode(child);
+    say(b"ns-mount parent: exit=");
+    say_u64(code as u64);
+    say(b"\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `jail`: chroot, then prove the walls - the boot's `/etc/motd` is
+/// gone from view, the jail's own busybox resolves by absolute path.
+fn mode_jail() -> ! {
+    let path = b"/jail\0";
+    if syscall3(SYS_CHROOT, path.as_ptr() as u64, 0, 0) != 0 {
+        say(b"jail: chroot refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let slash = b"/\0";
+    if syscall3(SYS_CHDIR, slash.as_ptr() as u64, 0, 0) != 0 {
+        say(b"jail: chdir refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The boot's motd must not be visible: the jail hides it.
+    let motd = b"/etc/motd\0";
+    let fd = syscall3(SYS_OPEN, motd.as_ptr() as u64, 0, 0);
+    if fd != ENOENT {
+        say(b"jail: the boot's motd leaked in\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    say(b"jail-no-motd\n");
+    // The jail's own sh link resolves - through the jail, not around
+    // it: an absolute target re-enters at the jail's root.
+    let sh = b"/bin/sh\0";
+    let fd = syscall3(SYS_OPEN, sh.as_ptr() as u64, 0, 0);
+    if fd < 0 {
+        say(b"jail: own sh link missing\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let _ = syscall3(SYS_CLOSE, fd as u64, 0, 0);
+    say(b"jail-bin-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `container`: the phase 8 criterion in one process - all three NEW*
+/// flags at once, the jail, the tmpfs, the name, then busybox `sh`
+/// whose markers (`pid=1`, `cell`, `in`) the ktest reads off the
+/// console transcript.
+fn mode_container() -> ! {
+    let flags = CLONE_SIGCHLD | CLONE_NEWPID | CLONE_NEWUTS | CLONE_NEWNS;
+    let child = syscall6(SYS_CLONE, flags, 0, 0, 0, 0, 0);
+    if child == 0 {
+        let jail = b"/jail\0";
+        if syscall3(SYS_CHROOT, jail.as_ptr() as u64, 0, 0) != 0 {
+            say(b"container: chroot refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        // chdir("/") - the POSIX container dance: the old cwd points
+        // outside the new root and must not survive.
+        let slash = b"/\0";
+        if syscall3(SYS_CHDIR, slash.as_ptr() as u64, 0, 0) != 0 {
+            say(b"container: chdir refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        let src = b"none\0";
+        let tgt = b"/tmp\0";
+        let fstype = b"tmpfs\0";
+        if syscall6(SYS_MOUNT, src.as_ptr() as u64, tgt.as_ptr() as u64, fstype.as_ptr() as u64, 0, 0, 0) != 0 {
+            say(b"container: mount refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        let name = b"cell\0";
+        if syscall3(SYS_SETHOSTNAME, name.as_ptr() as u64, 4, 0) != 0 {
+            say(b"container: sethostname refused\n");
+            syscall3(SYS_EXIT, 1, 0, 0);
+            unreachable!("exit never returns");
+        }
+        // The busybox shell, whose output the check matches. The
+        // applets it needs resolve through the jail's own link farm.
+        static BIN: &[u8] = b"/bin/busybox\0";
+        static P0: &[u8] = b"busybox\0";
+        static P1: &[u8] = b"sh\0";
+        static P2: &[u8] = b"-c\0";
+        static CMD: &[u8] = b"echo pid=$$; hostname; touch /tmp/in; ls /tmp\0";
+        static NULL: u64 = 0;
+        let argv = [
+            P0.as_ptr() as u64,
+            P1.as_ptr() as u64,
+            P2.as_ptr() as u64,
+            CMD.as_ptr() as u64,
+            core::ptr::addr_of!(NULL) as u64,
+        ];
+        let exec = syscall3(SYS_EXECVE, BIN.as_ptr() as u64, argv.as_ptr() as u64, 0);
+        say(b"container: exec refused ");
+        say_u64(exec as u64);
+        say(b"\n");
+        syscall3(SYS_EXIT, 127, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let (code, sig) = wait_and_decode(child);
+    say(b"container parent: exit=");
+    say_u64(code as u64);
+    say(b" sig=");
+    say_u64(sig as u64);
+    say(b"\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `limit`: a one-megabyte `RLIMIT_AS`, then the break keeps growing.
+/// The kernel must answer the violation with SIGKILL before the
+/// caller can print another byte.
+fn mode_limit() -> ! {
+    let rlim: [u64; 2] = [LIMIT_BYTES, LIMIT_BYTES];
+    if syscall3(SYS_SETRLIMIT, RLIMIT_AS, rlim.as_ptr() as u64, 0) != 0 {
+        say(b"limit: setrlimit refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    say(b"limit: ceiling set, growing\n");
+    let mut cur = syscall3(SYS_BRK, 0, 0, 0) as u64;
+    loop {
+        cur += 64 * 1024;
+        let got = syscall3(SYS_BRK, cur, 0, 0) as u64;
+        if got != cur {
+            // The kernel answered ENOMEM where Linux would have
+            // accepted - fine, keep pushing; the wall answers SIGKILL
+            // either way, and this line proves we survived one refusal.
+            say(b"limit: a refusal, still alive\n");
+        }
+        core::hint::black_box(cur);
+    }
+}
+
+/// The Rust half of the entry: the greeting, the mode dispatch, the
+/// preemptible spin, and the exit.
 #[unsafe(no_mangle)]
 extern "C" fn nivis_user_main(argc: u64, second: u64) -> ! {
     let msg = b"nivis: hello from ring 3, via the syscall instruction\n";
     let _ = syscall3(SYS_WRITE, 1, msg.as_ptr() as u64, msg.len() as u64);
 
-    // The signal check's mode: argv[1] == "segv" means a deliberate
-    // fault. One volatile store to the never-mapped zero page, and the
-    // page-fault handler should kill this task with SIGSEGV - the
-    // parent's wait4 reads signal 11 while the kernel itself carries
-    // on to the next check.
-    if argc > 1 && arg_is_segv(second) {
-        unsafe {
-            let zero = 0u64 as *mut u64;
-            core::ptr::write_volatile(zero, 0xdead_beef);
+    if argc > 1 {
+        if arg_is(second, b"segv\0") {
+            mode_segv();
+        }
+        if arg_is(second, b"ns-pid\0") {
+            mode_ns_pid();
+        }
+        if arg_is(second, b"ns-uts\0") {
+            mode_ns_uts();
+        }
+        if arg_is(second, b"ns-mount\0") {
+            mode_ns_mount();
+        }
+        if arg_is(second, b"jail\0") {
+            mode_jail();
+        }
+        if arg_is(second, b"container\0") {
+            mode_container();
+        }
+        if arg_is(second, b"limit\0") {
+            mode_limit();
         }
     }
 

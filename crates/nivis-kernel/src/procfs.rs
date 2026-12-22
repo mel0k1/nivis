@@ -70,7 +70,13 @@ impl DirNode {
     fn root() -> Self {
         let mut names = vec![String::from("self")];
         let mut types = vec![DT_DIR];
-        names.extend(proc::ids().iter().map(|pid| format!("{pid}")));
+        // The caller's pid namespace spells the listing: local pids of
+        // its members only, the wall holding for `ls /proc`.
+        names.extend(
+            proc::ids_in_current_ns()
+                .iter()
+                .map(|(_, local)| format!("{local}")),
+        );
         types.resize(names.len(), DT_DIR);
         Self {
             names,
@@ -101,24 +107,41 @@ impl FileSystem for ProcFs {
             Some((head, rest)) => (head, rest),
             None => (path, ""),
         };
-        let pid = match head {
+        // The pid in the path is the CALLER's namespace's: translated
+        // to the global id the registry serves. A local pid across the
+        // wall does not resolve - NotFound, not the process.
+        let ns = proc::ns_of(sched::current_id());
+        let (global, local) = match head {
             // `self` runs in the caller's context, so the caller's id
             // is the right target - see the module header.
-            "self" => sched::current_id(),
-            head => head.parse::<u64>().map_err(|_| VfsError::NotFound)?,
+            "self" => {
+                let global = sched::current_id();
+                let local = ns.as_ref().map_or(global, |n| n.pid.local_of(global));
+                (global, local)
+            }
+            head => {
+                let local = head.parse::<u64>().map_err(|_| VfsError::NotFound)?;
+                let global = ns
+                    .as_ref()
+                    .and_then(|n| n.pid.global_of(local))
+                    .ok_or(VfsError::NotFound)?;
+                (global, local)
+            }
         };
-        let Some(entry) = proc::snapshot(pid) else {
+        let Some(entry) = proc::snapshot(global) else {
             return Err(VfsError::NotFound);
         };
+        // The node numbers and the status `Pid:` column speak the
+        // caller's local pid, so `ps` inside a namespace reads its own.
         match rest {
-            "" => Ok(Arc::new(DirNode::pid(pid))),
+            "" => Ok(Arc::new(DirNode::pid(local))),
             "cmdline" => Ok(Arc::new(ProcFile {
-                ino: file_ino(pid, 0),
+                ino: file_ino(local, 0),
                 content: sig::cmdline_bytes(&entry.argv),
             })),
             "status" => Ok(Arc::new(ProcFile {
-                ino: file_ino(pid, 1),
-                content: status_bytes(pid, &entry.argv),
+                ino: file_ino(local, 1),
+                content: status_bytes(local, &entry.argv),
             })),
             _ => Err(VfsError::NotFound),
         }

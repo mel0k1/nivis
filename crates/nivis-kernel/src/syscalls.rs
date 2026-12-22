@@ -32,17 +32,23 @@
 
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::net;
+use crate::ns;
+use crate::ramfs;
 use nivis_abi::error::AbiError;
+use nivis_abi::syscall::sig_number::SIGKILL;
 use nivis_abi::syscall::{
-    arch, fcntl_cmd, number, open_flags, poll_, prot_flags, sockaddr_in, socket_, sockopt,
+    arch, clone_flag, fcntl_cmd, number, open_flags, poll_, prot_flags, rlimit_resource,
+    sockaddr_in, socket_, sockopt,
 };
 use nivis_core::frame::Serial;
 use nivis_core::frame::VirtAddr;
 use nivis_core::frame::idt::TrapFrame;
+use nivis_core::frame::{disable_interrupts, enable_interrupts};
 use nivis_core::mm::paging::{Flags, Mapper};
 use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
@@ -135,12 +141,19 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::SETUID | number::SETGID => 0, // single-user: nobody to drop
         number::ARCH_PRCTL => sys_arch_prctl(frame),
         number::FORK => sys_fork(frame),
+        number::CLONE => sys_clone(frame),
+        number::CHROOT => sys_chroot(frame),
         number::UNAME => sys_uname(frame),
         number::FCNTL => sys_fcntl(frame),
         number::GETCWD => sys_getcwd(frame),
         number::CHDIR => sys_chdir(frame),
-        number::GETPID => sched::current_id() as i64,
-        number::GETPPID => sched::current_parent() as i64,
+        // The pid the caller's namespace spells: local where the task
+        // lives inside one, the global id at the root.
+        number::GETPID => pid_for_display(sched::current_id()),
+        number::GETPPID => match proc::ns_of(sched::current_id()) {
+            Some(ns) => ns::local_parent(sched::current_parent(), &ns) as i64,
+            None => sched::current_parent() as i64,
+        },
         number::GETDENTS64 => sys_getdents64(frame),
         number::WAIT4 => sys_wait4(frame),
         number::SET_TID_ADDRESS => sched::current_id() as i64,
@@ -158,6 +171,18 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         // only shape this kernel has, so a timer has nothing to trip.
         number::SETITIMER => 0,
         number::GETTID => sched::current_id() as i64,
+        number::GETRLIMIT => sys_getrlimit(frame),
+        number::SETRLIMIT => sys_setrlimit(frame),
+        number::MOUNT => sys_mount(frame),
+        number::UMOUNT2 => sys_umount2(frame),
+        number::SETHOSTNAME => sys_sethostname(frame),
+        number::PRLIMIT64 => sys_prlimit64(frame),
+        // Timestamps the ramfs does not keep: accepted, dropped - but
+        // the target's existence is checked, or busybox `touch` would
+        // believe it set an mtime on a file that does not exist and
+        // never create it.
+        number::UTIMENSAT | number::FUTIMESAT => timestamps_target(frame.rsi),
+        number::UTIMES => timestamps_target(frame.rdi),
         // Private nivis calls, past the Linux table: the IPC surface
         // off-frame rays speak. No Linux binary sends these numbers.
         number::NIVIS_IPC_SEND => ipc::sys_ipc_send(frame),
@@ -198,7 +223,16 @@ fn sys_kill(frame: &TrapFrame) -> i64 {
     if pid <= 0 || !(0..=255).contains(&sig) {
         return neg(AbiError::InvalidArgument);
     }
-    kill_result(frame, sig::send(pid as u64, sig as u8, sched::current_id()))
+    // The pid is the caller's namespace's: translated to the global
+    // task id the signal ray serves. An unknown local pid - a process
+    // across the wall - is ESRCH, the wall holding.
+    let target = match proc::ns_of(sched::current_id()).and_then(|ns| ns.pid.global_of(pid as u64))
+    {
+        Some(target) => target,
+        None if proc::ns_of(sched::current_id()).is_none() => pid as u64,
+        None => return neg(AbiError::NoSuchProcess),
+    };
+    kill_result(frame, sig::send(target, sig as u8, sched::current_id()))
 }
 
 /// The shared tail of every kill-flavored call: success, the caller's
@@ -223,10 +257,19 @@ fn tgkill(frame: &TrapFrame) -> i64 {
     if tgid <= 0 || tid <= 0 || !(0..=255).contains(&sig) {
         return neg(AbiError::InvalidArgument);
     }
-    if proc::snapshot(tid as u64).is_none() {
+    let caller_ns = proc::ns_of(sched::current_id());
+    let target = match caller_ns
+        .as_ref()
+        .and_then(|ns| ns.pid.global_of(tid as u64))
+    {
+        Some(target) => target,
+        None if caller_ns.is_none() => tid as u64,
+        None => return neg(AbiError::NoSuchProcess),
+    };
+    if proc::snapshot(target).is_none() {
         return neg(AbiError::NoSuchProcess);
     }
-    kill_result(frame, sig::send(tid as u64, sig as u8, sched::current_id()))
+    kill_result(frame, sig::send(target, sig as u8, sched::current_id()))
 }
 
 /// `rt_sigprocmask(how, set, oldset, sigsetsize)`: the blocked mask.
@@ -584,8 +627,11 @@ fn open_common(path_ptr: u64, flags: u64) -> i64 {
         return neg(AbiError::InvalidArgument);
     };
     let accmode = flags & open_flags::O_ACCMODE;
-    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = vfs::join(&cwd, &path);
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    // The chroot jail prefixes the path before the mount table sees
+    // it: inside the wall, `/` is the jail.
+    let full = vfs::join_root(&root, &cwd, &path);
 
     let node = if flags & open_flags::O_CREAT != 0 {
         match vfs::resolve_or_create(&full) {
@@ -732,10 +778,24 @@ fn sys_dup2(frame: &TrapFrame) -> i64 {
 /// memory layout - and a child that returns 0 where the parent sees the
 /// child's id.
 fn sys_fork(frame: &TrapFrame) -> i64 {
+    fork_like(frame, 0)
+}
+
+/// The shared fork machinery behind `fork` and `clone`: a full copy
+/// of the parent - registry entry, address space, syscall frame -
+/// with `clone`'s flag word deciding which namespace walls the child
+/// is born outside of. The child returns from the syscall with rax 0,
+/// the parent with the child's task id: the fork contract either way.
+fn fork_like(frame: &TrapFrame, flags: u64) -> i64 {
     let parent_id = sched::current_id();
     let parent_space = sched::current_space();
     let name = sched::current_name();
-
+    // Fork is atomic: it copies a megabyte of address space and
+    // rebuilds tables - a forced death mid-way would abandon the
+    // half-built child and its frames. Nothing in here yields, so
+    // the interrupts-off span is short and bounded.
+    disable_interrupts();
+    let _int = IntGuard;
     let Ok(child_space) = user::clone_space(parent_space) else {
         return neg(AbiError::OutOfMemory);
     };
@@ -750,12 +810,23 @@ fn sys_fork(frame: &TrapFrame) -> i64 {
         return neg(AbiError::BadFileDescriptor);
     };
     child.pending = 0;
+    // The clone flag word: each NEW* bit swaps that namespace
+    // dimension for a fresh one the child owns, the rest ride along.
+    child.ns = ns::fork_namespaces(&child.ns, flags);
 
     // The id is reserved before anything depends on it: once the task is
     // in the table the tick can run it, and the child's first syscall
     // looks up its registry entry by id.
     let id = sched::reserve_task_id();
     proc::create_cloned(id, child);
+    // A fresh pid namespace numbers its first member from 1: the
+    // child registers under the triplet it now carries. The root
+    // namespace keeps no table - local is global there.
+    if let Some(child_ns) = proc::ns_of(id)
+        && !child_ns.pid.is_root()
+    {
+        child_ns.pid.register(id);
+    }
 
     // The child starts as a copy of the parent's syscall frame, parked
     // on its own kernel stack, with rax = 0: `nivis_resume` pops it and
@@ -858,6 +929,12 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
         rights = rights.union(Flags::NO_EXECUTE);
     }
 
+    // The wall before the work: a fixed remap replaces live pages and
+    // nets zero, everything else charges the span fresh.
+    let pages = if fixed { 0 } else { span / FRAME_SIZE };
+    if !charge_or_die(frame, pages) {
+        return neg(AbiError::OutOfMemory); // never reached: the process died
+    }
     let hhdm = crate::vmem::hhdm_offset();
     let mut backend = checked_backend();
     let mut mapper = Mapper::at_root(&mut backend, sched::current_space());
@@ -871,9 +948,9 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
             && let Ok(old) = mapper.translate(VirtAddr::new(page))
             && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
         {
-            user::free_frame(old.as_u64() / FRAME_SIZE);
+            user::free_frame(sched::current_space(), old.as_u64() / FRAME_SIZE);
         }
-        let Ok(new) = user::alloc_frame() else {
+        let Ok(new) = user::alloc_frame(sched::current_space()) else {
             rollback(&mut mapper, &mut mapped);
             return neg(AbiError::OutOfMemory);
         };
@@ -896,7 +973,7 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
                 mapped.push(page);
             }
             Err(_) => {
-                user::free_frame(new);
+                user::free_frame(sched::current_space(), new);
                 rollback(&mut mapper, &mut mapped);
                 return neg(AbiError::OutOfMemory);
             }
@@ -962,11 +1039,12 @@ fn sys_mprotect(frame: &TrapFrame) -> i64 {
 
 /// Gives back the pages a failed `mmap` already laid down.
 fn rollback(mapper: &mut Mapper<'_>, mapped: &mut Vec<u64>) {
+    let space = sched::current_space();
     for page in mapped.drain(..) {
         if let Ok(phys) = mapper.translate(VirtAddr::new(page))
             && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
         {
-            user::free_frame(phys.as_u64() / FRAME_SIZE);
+            user::free_frame(space, phys.as_u64() / FRAME_SIZE);
         }
     }
 }
@@ -1031,7 +1109,7 @@ fn sys_munmap(frame: &TrapFrame) -> i64 {
         if let Ok(phys) = mapper.translate(VirtAddr::new(page))
             && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
         {
-            user::free_frame(phys.as_u64() / FRAME_SIZE);
+            user::free_frame(sched::current_space(), phys.as_u64() / FRAME_SIZE);
         }
     }
     0
@@ -1044,6 +1122,24 @@ fn sys_munmap(frame: &TrapFrame) -> i64 {
 /// and the mmap region's lowest address bound both directions.
 fn sys_brk(frame: &TrapFrame) -> i64 {
     let want = frame.rdi;
+    // The memory wall first, outside the registry lock: growth past
+    // the ceiling kills the violator before a single frame moves.
+    if want != 0 {
+        let (cur, growing) = proc::with(sched::current_id(), |p| {
+            (
+                p.brk,
+                want > p.brk && want > p.brk_floor && want < p.mmap_top,
+            )
+        })
+        .unwrap_or((0, false));
+        if growing {
+            let pages =
+                (want.next_multiple_of(FRAME_SIZE) - cur.next_multiple_of(FRAME_SIZE)) / FRAME_SIZE;
+            if !charge_or_die(frame, pages) {
+                return neg(AbiError::OutOfMemory); // never reached: the process died
+            }
+        }
+    }
     proc::with(sched::current_id(), |p| {
         if want == 0 {
             return p.brk as i64;
@@ -1092,7 +1188,7 @@ fn sys_brk(frame: &TrapFrame) -> i64 {
                     }
                     continue;
                 }
-                let Some(new) = user::alloc_frame().ok() else {
+                let Some(new) = user::alloc_frame(sched::current_space()).ok() else {
                     ok = false;
                     break;
                 };
@@ -1102,7 +1198,7 @@ fn sys_brk(frame: &TrapFrame) -> i64 {
                     Flags::USER.union(Flags::WRITABLE).union(Flags::NO_EXECUTE),
                 );
                 if mapped.is_err() {
-                    user::free_frame(new);
+                    user::free_frame(sched::current_space(), new);
                     ok = false;
                     break;
                 }
@@ -1121,7 +1217,7 @@ fn sys_brk(frame: &TrapFrame) -> i64 {
                 if let Ok(phys) = mapper.translate(VirtAddr::new(page))
                     && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
                 {
-                    user::free_frame(phys.as_u64() / FRAME_SIZE);
+                    user::free_frame(sched::current_space(), phys.as_u64() / FRAME_SIZE);
                 }
             }
         }
@@ -1136,9 +1232,16 @@ fn sys_brk(frame: &TrapFrame) -> i64 {
 /// `uname(buf)`: the utsname a libc wants, 65 bytes per field.
 fn sys_uname(frame: &TrapFrame) -> i64 {
     let mut fields: [u8; 6 * 65] = [0; 6 * 65];
+    // Nodename is the uts namespace's hostname - `hostname` inside a
+    // container reads its own, the boot reads its own. The rest are
+    // static kernel facts.
+    let nodename = match proc::ns_of(sched::current_id()) {
+        Some(ns) => ns.uts.hostname().to_string(),
+        None => alloc::string::String::from("nivis"),
+    };
     let names: [&str; 6] = [
         "Linux",
-        "nivis",
+        &nodename,
         nivis_core::VERSION,
         concat!("nivis ", env!("CARGO_PKG_VERSION")),
         "x86_64",
@@ -1179,14 +1282,309 @@ fn sys_chdir(frame: &TrapFrame) -> i64 {
         return neg(AbiError::InvalidArgument);
     };
     let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = vfs::join(&cwd, &path);
+    let inner = vfs::join(&cwd, &path);
+    let root = proc::with(sched::current_id(), |p| p.root.clone()).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
     match vfs::resolve(&full) {
         Ok(node) if node.kind() == FileType::Dir => {
-            proc::with(sched::current_id(), |p| p.cwd = full);
+            // The registry's cwd stays jail-relative: `getcwd` serves
+            // it with one leading slash, the jail as the root.
+            proc::with(sched::current_id(), |p| p.cwd = inner);
             0
         }
         Ok(_) => neg(AbiError::NotADirectory),
         Err(err) => neg_vfs(err),
+    }
+}
+
+// ---- the container surface: clone, chroot, mount, hostname, limits ----
+//
+// Roadmap phase 8. A container is a fork whose child left the shared
+// registries behind; the calls below are its doors. Every one speaks
+// a Linux number with Linux semantics - busybox's chroot, mount and
+// hostname applets run against them unmodified.
+
+/// `clone(flags, ...)`: the namespace-forming fork. The flag word is
+/// validated, not downgraded: a caller that asked to share its
+/// address space (threads, vfork, pidfd) must not silently get a
+/// fork. The honored bits - SIGCHLD plus the three NEW* walls - are
+/// exactly what a container's initializer sends.
+fn sys_clone(frame: &TrapFrame) -> i64 {
+    let flags = frame.rdi;
+    if flags & !(clone_flag::SIGCHLD | clone_flag::NEWNS | clone_flag::NEWUTS | clone_flag::NEWPID)
+        != 0
+    {
+        return neg(AbiError::InvalidArgument);
+    }
+    fork_like(frame, flags)
+}
+
+/// `chroot(path)`: the jail's gate. The new root must resolve to a
+/// directory; the registry stores it and every later path the process
+/// resolves wears it. Nested jails compound - the path resolves under
+/// the current one first, so walls only grow inward.
+fn sys_chroot(frame: &TrapFrame) -> i64 {
+    let Ok(path) = user_path(frame.rdi) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
+    match vfs::resolve_follow(&root, &full) {
+        Ok(node) if node.kind() == FileType::Dir => {
+            proc::with(sched::current_id(), |p| p.root = full);
+            0
+        }
+        Ok(_) => neg(AbiError::NotADirectory),
+        Err(err) => neg_vfs(err),
+    }
+}
+
+/// `sethostname(name, len)`: the uts namespace's one mutable fact.
+/// Anything past the utsname field width is an EINVAL, the libc
+/// contract.
+fn sys_sethostname(frame: &TrapFrame) -> i64 {
+    let (ptr, len) = (frame.rdi, frame.rsi as usize);
+    if ptr == 0 || len == 0 || len > 64 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let mut stage = vec![0u8; len];
+    if user::copy_from_user(ptr, &mut stage) != len {
+        return neg(AbiError::InvalidArgument);
+    }
+    let Ok(name) = core::str::from_utf8(&stage) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let Some(ns) = proc::ns_of(sched::current_id()) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    match ns.uts.set_hostname(name) {
+        Ok(()) => 0,
+        Err(()) => neg(AbiError::InvalidArgument),
+    }
+}
+
+/// `mount(source, target, fstype, flags, data)`: tmpfs and procfs
+/// inside the caller's mount namespace. The mount point must be an
+/// existing directory, the mount(2) rule; the filesystem lands on the
+/// namespace's overlay - the base table stays exactly as the boot
+/// left it, and the mount dies with the namespace.
+fn sys_mount(frame: &TrapFrame) -> i64 {
+    let Ok(target) = user_path(frame.rsi) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let Ok(fstype) = user_path(frame.rdx) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &target);
+    match vfs::resolve_follow(&root, &full) {
+        Ok(node) if node.kind() == FileType::Dir => {}
+        Ok(_) => return neg(AbiError::NotADirectory),
+        Err(err) => return neg_vfs(err),
+    }
+    let fs: Arc<dyn vfs::FileSystem> = match fstype.as_str() {
+        "tmpfs" | "ramfs" => ramfs::RamFs::new(),
+        // A procfs instance of one's own: it renders from the live
+        // registry on every read, so it already shows the caller's
+        // pid namespace, not the boot's.
+        "proc" => Arc::new(crate::procfs::ProcFs),
+        // ext2 needs a block device this call form does not carry;
+        // anything else is unknown.
+        _ => return neg(AbiError::NotImplemented),
+    };
+    let Some(ns) = proc::ns_of(sched::current_id()) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let result = if ns.root {
+        vfs::mount(&full, fs)
+    } else {
+        ns.mnt.mount(&full, fs)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(err) => neg_vfs(err),
+    }
+}
+
+/// `umount2(target, flags)`: removes the caller's namespace's mount.
+/// An overlay mount leaves quietly; the base table is not reachable
+/// from inside a namespace - the wall again.
+fn sys_umount2(frame: &TrapFrame) -> i64 {
+    let Ok(target) = user_path(frame.rdi) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &target);
+    let Some(ns) = proc::ns_of(sched::current_id()) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let result = if ns.root {
+        vfs::unmount(&full)
+    } else {
+        ns.mnt.unmount(&full)
+    };
+    match result {
+        Ok(()) => 0,
+        Err(err) => neg_vfs(err),
+    }
+}
+
+/// Reads the `struct rlimit` a libc lays out: two u64, cur then max.
+fn rlimit_from_user(ptr: u64) -> Result<(u64, u64), AbiError> {
+    let mut stage = [0u8; 16];
+    if user::copy_from_user(ptr, &mut stage) != 16 {
+        return Err(AbiError::InvalidArgument);
+    }
+    let cur = u64::from_le_bytes(stage[0..8].try_into().expect("sized"));
+    let max = u64::from_le_bytes(stage[8..16].try_into().expect("sized"));
+    Ok((cur, max))
+}
+
+/// Writes the `struct rlimit` back to user memory.
+fn rlimit_to_user(ptr: u64, cur: u64, max: u64) -> Result<(), AbiError> {
+    let mut bytes = [0u8; 16];
+    bytes[0..8].copy_from_slice(&cur.to_le_bytes());
+    bytes[8..16].copy_from_slice(&max.to_le_bytes());
+    if user::copy_to_user(ptr, &bytes) != 16 {
+        return Err(AbiError::InvalidArgument);
+    }
+    Ok(())
+}
+
+/// `setrlimit(resource, new)`: the per-process ceilings. Only
+/// `RLIMIT_AS` means anything this kernel enforces; every other
+/// resource is accepted and stored nowhere, the honest shape for a
+/// kernel with one wall.
+fn sys_setrlimit(frame: &TrapFrame) -> i64 {
+    let (res, ptr) = (frame.rdi, frame.rsi);
+    let (cur, max) = match rlimit_from_user(ptr) {
+        Ok(v) => v,
+        Err(err) => return neg(err),
+    };
+    if cur > max {
+        return neg(AbiError::InvalidArgument);
+    }
+    if res == rlimit_resource::AS {
+        proc::with(sched::current_id(), |p| p.limit_as_bytes = cur);
+    }
+    0
+}
+
+/// `getrlimit(resource, old)`: the ceiling as stored, `RLIM_INFINITY`
+/// where no wall stands.
+fn sys_getrlimit(frame: &TrapFrame) -> i64 {
+    let (res, ptr) = (frame.rdi, frame.rsi);
+    let cur = limit_of(res);
+    match rlimit_to_user(ptr, cur, cur) {
+        Ok(()) => 0,
+        Err(err) => neg(err),
+    }
+}
+
+/// `prlimit64(pid, resource, new, old)`: the call musl's setrlimit
+/// actually sends. Pid 0 is the caller; another pid has no root path
+/// here and answers ESRCH.
+fn sys_prlimit64(frame: &TrapFrame) -> i64 {
+    let (pid, res, new_ptr, old_ptr) = (frame.rdi as i64, frame.rsi, frame.rdx, frame.r10);
+    if pid != 0 {
+        return neg(AbiError::NoSuchProcess);
+    }
+    if new_ptr != 0 {
+        let (cur, max) = match rlimit_from_user(new_ptr) {
+            Ok(v) => v,
+            Err(err) => return neg(err),
+        };
+        if cur > max {
+            return neg(AbiError::InvalidArgument);
+        }
+        if res == rlimit_resource::AS {
+            proc::with(sched::current_id(), |p| p.limit_as_bytes = cur);
+        }
+    }
+    if old_ptr != 0 {
+        let cur = limit_of(res);
+        if let Err(err) = rlimit_to_user(old_ptr, cur, cur) {
+            return neg(err);
+        }
+    }
+    0
+}
+
+/// The stored ceiling for a resource, `RLIM_INFINITY` where none.
+fn limit_of(res: u64) -> u64 {
+    if res == rlimit_resource::AS {
+        proc::with(sched::current_id(), |p| p.limit_as_bytes).unwrap_or(u64::MAX)
+    } else {
+        rlimit_resource::INFINITY
+    }
+}
+
+/// The target check behind the timestamps no-op: the path must
+/// resolve, jail prefixes and mount namespaces included - ENOENT is
+/// what tells `touch` to go create the file.
+fn timestamps_target(path_ptr: u64) -> i64 {
+    let Ok(path) = user_path(path_ptr) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
+    match vfs::resolve_follow(&root, &full) {
+        Ok(_) => 0,
+        Err(err) => neg_vfs(err),
+    }
+}
+
+/// The memory wall: `pages` fresh frames against the caller's
+/// `RLIMIT_AS`. Growth past the ceiling answers SIGKILL to the
+/// violator and never returns from here - the roadmap criterion,
+/// "the limit kills the process that violates it".
+fn charge_or_die(frame: &TrapFrame, pages: u64) -> bool {
+    if pages == 0 {
+        return true;
+    }
+    let limit = proc::with(sched::current_id(), |p| p.limit_as_bytes).unwrap_or(u64::MAX);
+    if limit == u64::MAX {
+        return true;
+    }
+    let used = (user::frames_of(sched::current_space()) + pages) * FRAME_SIZE;
+    if used <= limit {
+        return true;
+    }
+    crate::klog::print(core::format_args!(
+        "mem: task {} grew past its RLIMIT_AS ({} > {}), SIGKILL",
+        sched::current_id(),
+        used,
+        limit
+    ));
+    kill_result(
+        frame,
+        sig::send(sched::current_id(), SIGKILL, sched::current_id()),
+    );
+    false
+}
+
+/// Re-arms interrupts when a heavy loader handler returns. The one
+/// exit that skips it - `execve`'s jump into the new image - is
+/// corrected anyway: the saved user frame carries IF=1, the syscall
+/// epilogue restores it.
+struct IntGuard;
+
+impl Drop for IntGuard {
+    fn drop(&mut self) {
+        enable_interrupts();
+    }
+}
+
+/// The calling task's pid as its pid namespace spells it - local
+/// where the task lives inside one, the global id at the root.
+fn pid_for_display(global: u64) -> i64 {
+    match proc::ns_of(global) {
+        Some(ns) => ns.pid.local_of(global) as i64,
+        None => global as i64,
     }
 }
 
@@ -1289,10 +1687,11 @@ fn sys_stat(frame: &TrapFrame) -> i64 {
     let Ok(path) = user_path(path_ptr) else {
         return neg(AbiError::InvalidArgument);
     };
-    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = vfs::join(&cwd, &path);
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
     let node = if follow {
-        vfs::resolve_follow(&full)
+        vfs::resolve_follow(&root, &full)
     } else {
         vfs::resolve(&full)
     };
@@ -1363,9 +1762,16 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
         Ok(argv) => argv,
         Err(err) => return neg(err),
     };
-    let cwd = proc::with(sched::current_id(), |p| p.cwd.clone()).unwrap_or_default();
-    let full = vfs::join(&cwd, &path);
-    let node = match vfs::resolve_follow(&full) {
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    // Exec is atomic, like fork: megabytes load, tables build, and a
+    // forced death mid-way would leak the image bytes and the
+    // half-built space. The jump into the new image never returns
+    // through here - the saved frame's IF=1 re-arms the interrupts.
+    disable_interrupts();
+    let _int = IntGuard;
+    let full = vfs::join_root(&root, &cwd, &path);
+    let node = match vfs::resolve_follow(&root, &full) {
         Ok(node) if node.kind() != FileType::Dir => node,
         Ok(_) => return neg(AbiError::NotADirectory),
         Err(err) => return neg_vfs(err),
@@ -1375,6 +1781,7 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
     let Some(bytes) = vfs::node_bytes(node.as_ref()) else {
         return neg(AbiError::NoSuchEntry);
     };
+
     // AT_EXECFN carries the path execve resolved - the fact a libc's
     // program name rides on - with the leading slash back.
     let image = match user::load_elf_exec(&format!("/{full}"), &bytes, &argv) {
@@ -1397,13 +1804,17 @@ fn sys_execve(frame: &TrapFrame) -> i64 {
 
     // The resume below never returns: everything this handler owns is
     // dropped by hand, or the abandoned frame leaks it - a megabyte of
-    // image bytes per exec, in the worst case.
+    // image bytes per exec, in the worst case. `root` is the one that
+    // bites only inside a jail: an empty String owns nothing, a jail
+    // path owns 16 bytes per exec, and the closing heap check finds
+    // every one of them.
     let saved_rsp = image.saved_rsp;
     drop(bytes);
     drop(argv);
     drop(node);
     drop(full);
     drop(cwd);
+    drop(root);
     drop(path);
     unsafe { sched::resume_now(saved_rsp) }
 }

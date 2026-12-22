@@ -100,6 +100,53 @@ pub mod number {
     pub const NIVIS_IPC_SEND: u64 = 1024;
     /// The owner's receive on a channel; blocks by yielding.
     pub const NIVIS_IPC_RECV: u64 = 1025;
+    /// `clone`: the namespace-forming fork, a Linux number spoken
+    /// with a Linux flag word - the container's front door.
+    pub const CLONE: u64 = 56;
+    /// `chroot`: the process's own filesystem root. (x86-64 puts
+    /// wait4 on 61; chroot rides 161.)
+    pub const CHROOT: u64 = 161;
+    /// `getrlimit`/`setrlimit`: the per-process ceilings.
+    pub const GETRLIMIT: u64 = 97;
+    pub const SETRLIMIT: u64 = 160;
+    /// `mount`/`umount2`: namespace-local mounts, tmpfs and procfs.
+    pub const MOUNT: u64 = 165;
+    pub const UMOUNT2: u64 = 166;
+    /// `sethostname`: the uts namespace's one mutable fact.
+    pub const SETHOSTNAME: u64 = 170;
+    /// `prlimit64`: the call musl's `setrlimit` actually sends, with
+    /// the pid argument - the same ceilings by another door.
+    pub const PRLIMIT64: u64 = 302;
+    /// The timestamps trio busybox `touch` walks when the first call
+    /// refuses: `utimensat`, `futimesat`, `utimes`. The ramfs keeps no
+    /// timestamps, so all three accept and drop their argument - the
+    /// file's mtime reads as zero, the honest shape for a ramfs.
+    pub const UTIMENSAT: u64 = 280;
+    pub const FUTIMESAT: u64 = 261;
+    pub const UTIMES: u64 = 235;
+}
+
+/// The `clone` flag word, the bits nivis honors. Everything else in
+/// the word - thread sharing, vfork - refuses: this kernel's `clone`
+/// is a fork that can also leave its namespaces behind.
+pub mod clone_flag {
+    /// Termination signal to the parent; fork's SIGCHLD shape.
+    pub const SIGCHLD: u64 = 17;
+    /// A fresh mount namespace for the child.
+    pub const NEWNS: u64 = 0x0002_0000;
+    /// A fresh uts namespace for the child.
+    pub const NEWUTS: u64 = 0x0400_0000;
+    /// A fresh pid namespace for the child: it comes out as pid 1.
+    pub const NEWPID: u64 = 0x2000_0000;
+}
+
+/// The `setrlimit`/`prlimit64` resource numbers nivis knows.
+pub mod rlimit_resource {
+    /// Address space: the ceiling the memory wall enforces with
+    /// SIGKILL, the container's memory limit.
+    pub const AS: u64 = 5;
+    /// The unlimited marker the rlimit struct carries.
+    pub const INFINITY: u64 = u64::MAX;
 }
 
 /// Address families and socket kinds of `socket`, Linux encoding.
