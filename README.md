@@ -28,17 +28,18 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - virtio: virtio-blk (PCI legacy, DMA, bounce-буферы) как второй диск - ext2 монтируется и с него; virtio-net + свой стек TCP/IP (Ethernet/ARP/IPv4/ICMP/UDP/DHCP, TCP-клиент)
 - socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` для AF_INET; адрес по DHCP от slirp, busybox `wget` скачивает файл с HTTP-сервера хоста
 - сеть вне кадра: сетевой стек собирается и как часть ядра, и как пользовательский процесс `netd` (флаг `NIVIS_NET=in|off`, по умолчанию off) - один и тот же код, два транспорта вызова (прямой и сообщения через IPC-каналы с правами); busybox `wget` работает в обеих позициях
+- контейнеры: pid/uts/mount-namespace (clone с NEW*-флагами), chroot с симлинк-изоляцией, mount/umount2 tmpfs и procfs в namespace, RLIMIT_AS, убивающий нарушителя SIGKILL; busybox-контейнер в ktest изолирован по pid и по корню
 - procfs: `/proc` смонтирован в VFS, `ls /proc` читается, `/proc/self/cmdline` и `/proc/self/status` (Name/State/Pid/PPid) генерируются из реестра процессов
 - сигналы: доставка по default action - terminate-набор убивает процесс, `wait4` отдаёт номер сигнала; маска через `rt_sigprocmask` (SIGKILL/SIGSTOP неперехватываемы), SIGSEGV из page fault убивает процесс вместо паники ядра
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
-- ktest: 61 проверка в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
+- ktest: 67 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run           # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest         # 61 проверка, код выхода 33 или 35
+make ktest         # 67 проверок, код выхода 33 или 35
 make ktest NET=in  # то же со стеком сети в кадре
 ```
 

@@ -28,17 +28,18 @@ Framekernel inside, hybrid outside - the mix is called the flake architecture.
 - virtio: virtio-blk (PCI legacy, DMA, bounce buffers) as a second disk - ext2 mounts from it too; virtio-net plus a hand-rolled TCP/IP stack (Ethernet/ARP/IPv4/ICMP/UDP/DHCP, a TCP client)
 - socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` for AF_INET; the address is leased over DHCP from slirp, busybox `wget` fetches a file from a host HTTP server
 - the network stack outside the frame: it builds both into the kernel and as a user-space `netd` process (`NIVIS_NET=in|off`, off by default) - one code base, two call transports (direct and messages over capability-checked IPC channels); busybox `wget` works in both positions
+- containers: pid/uts/mount namespaces (clone with the NEW* flags), chroot with symlink isolation, mount/umount2 tmpfs and procfs per namespace, and RLIMIT_AS that answers a violator with SIGKILL; the busybox container in the ktest is isolated by pid and by root
 - procfs: `/proc` mounted in the VFS, `ls /proc` reads it, `/proc/self/cmdline` and `/proc/self/status` (Name/State/Pid/PPid) render from the process registry
 - signals: delivery by default action - the terminate set kills the process and `wait4` reports the signal number; the mask lives behind `rt_sigprocmask` (SIGKILL/SIGSTOP unblockable), a SIGSEGV from a page fault kills the process instead of panicking the kernel
 - static busybox runs in QEMU: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` and other applets through a symlink farm; the dynamic busybox survives the whole musl startup: ld.so brings up libc, the applet prints its greeting, `kill` from the shell terminates a process (wait reports 128+signal)
-- ktest: 61 checks in QEMU; CI runs fmt/clippy/tests/boot - and the ktest in both positions of the network ray
+- ktest: 67 checks in QEMU; CI runs fmt/clippy/tests/boot - and the ktest in both positions of the network ray
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run    # busybox shell in QEMU, exit: Ctrl-A, X
-make ktest         # 61 checks, exit code 33 or 35
+make ktest         # 67 checks, exit code 33 or 35
 make ktest NET=in  # the same with the network stack in the frame
 ```
 
