@@ -33,6 +33,7 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - сигналы: доставка по default action - terminate-набор убивает процесс, `wait4` отдаёт номер сигнала; маска через `rt_sigprocmask` (SIGKILL/SIGSTOP неперехватываемы), SIGSEGV из page fault убивает процесс вместо паники ядра
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
 - ktest: 67 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
+- UEFI и реальное железо: гибридный ISO грузится и через BIOS, и через UEFI (CI гоняет ktest через OVMF); `mkusb.sh` строит dd-able USB-образ для реальных машин - BIOS и UEFI, шелл по умолчанию, ktest в меню
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
@@ -41,7 +42,10 @@ cargo build && cargo test
 make run           # shell busybox в QEMU, выход: Ctrl-A, X
 make ktest         # 67 проверок, код выхода 33 или 35
 make ktest NET=in  # то же со стеком сети в кадре
+make usb           # dd-able USB-образ: BIOS и UEFI, шелл по умолчанию
 ```
+
+Реальная машина (x86_64): `dd if=build/nivis-usb.img of=/dev/sdX bs=4M conv=fsync` - один стик грузится и через BIOS, и через UEFI; в меню - шелл по умолчанию и ktest. UEFI-прогон в QEMU: `FIRMWARE=ovmf ./scripts/run-ktest.sh`.
 
 Нужен Rust (версия пинется в rust-toolchain.toml), для запуска - qemu-system-x86, xorriso и e2fsprogs.
 

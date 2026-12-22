@@ -18,6 +18,11 @@ PORT=8360
 # The position under test: off (netd, the shipped policy) or in
 # (crystallized). The same checks must pass in both.
 NET=${NET:-off}
+# The firmware under test: bios (SeaBIOS, the default) or ovmf - the
+# same ISO through real firmware, the UEFI half of the phase 9 gate.
+FIRMWARE=${FIRMWARE:-bios}
+OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 
 echo "== kernel (net ray: $NET) =="
 NIVIS_NET=$NET cargo build --release --target x86_64-unknown-none
@@ -40,15 +45,24 @@ trap 'kill "$SERVER" 2>/dev/null || true' EXIT INT TERM
 # Give the server a moment to bind before the guest dials it.
 sleep 1
 
-echo "== qemu ktest =="
+echo "== qemu ktest (firmware: $FIRMWARE) =="
 status=0
+FW_ARGS=""
+if [ "$FIRMWARE" = "ovmf" ]; then
+    # OVMF rides pflash: read-only code, a writable VARS copy. The
+    # paths are the Debian trixie package's; the env overrides them
+    # for a local sysroot.
+    cp -f "$OVMF_VARS" build/ovmf-vars.fd
+    FW_ARGS="-drive if=pflash,format=raw,readonly=on,file=$OVMF_CODE -drive if=pflash,format=raw,file=build/ovmf-vars.fd"
+fi
 # QEMU_BIOS_DIRS comes from the local sysroot's qemu-env.sh when the
 # sandbox runs its own extracted QEMU; a system install needs nothing.
 # The monitor socket lets the script pull a framebuffer screenshot as
 # a CI artifact once the guest exits.
 rm -f build/ktest-monitor.sock
 # shellcheck disable=SC2086
-qemu-system-x86_64 -M pc -m 1G ${QEMU_BIOS_DIRS:-} \
+# shellcheck disable=SC2086
+qemu-system-x86_64 -M pc -m 1G ${QEMU_BIOS_DIRS:-} $FW_ARGS \
     -cdrom build/nivis.iso \
     -drive file=build/ext2.img,if=ide,format=raw \
     -drive if=none,id=dv0,file=build/ext2-virtio.img,format=raw \

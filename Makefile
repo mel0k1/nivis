@@ -20,6 +20,10 @@ ext2:
 run: iso
 	$(QEMU) $(QEMU_FLAGS) -cdrom build/nivis.iso -nographic
 
+usb: kernel
+	./scripts/get-limine.sh >/dev/null
+	./scripts/mkusb.sh release shell
+
 ktest: iso ext2
 	./scripts/run-ktest.sh
 

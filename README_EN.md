@@ -33,6 +33,7 @@ Framekernel inside, hybrid outside - the mix is called the flake architecture.
 - signals: delivery by default action - the terminate set kills the process and `wait4` reports the signal number; the mask lives behind `rt_sigprocmask` (SIGKILL/SIGSTOP unblockable), a SIGSEGV from a page fault kills the process instead of panicking the kernel
 - static busybox runs in QEMU: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` and other applets through a symlink farm; the dynamic busybox survives the whole musl startup: ld.so brings up libc, the applet prints its greeting, `kill` from the shell terminates a process (wait reports 128+signal)
 - ktest: 67 checks in QEMU; CI runs fmt/clippy/tests/boot - and the ktest in both positions of the network ray
+- UEFI and real hardware: the hybrid ISO boots through BIOS and UEFI alike (CI runs the ktest through OVMF); `mkusb.sh` builds a dd-able USB image for real machines - BIOS and UEFI, shell by default, ktest in the menu
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
@@ -40,8 +41,11 @@ cd nivis
 cargo build && cargo test
 make run    # busybox shell in QEMU, exit: Ctrl-A, X
 make ktest         # 67 checks, exit code 33 or 35
-make ktest NET=in  # the same with the network stack in the frame
+make ktest NET=in  # the same with the network stack in frame
+make usb           # dd-able USB image: BIOS and UEFI, shell by default
 ```
+
+Real machine (x86_64): `dd if=build/nivis-usb.img of=/dev/sdX bs=4M conv=fsync` - one stick boots through BIOS and through UEFI; the menu offers the shell by default and the ktest. The UEFI run in QEMU: `FIRMWARE=ovmf ./scripts/run-ktest.sh`.
 
 Rust is required (pinned in rust-toolchain.toml); to boot - qemu-system-x86, xorriso and e2fsprogs.
 
