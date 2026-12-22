@@ -25,6 +25,7 @@ macro_rules! klog {
 mod banner;
 mod ext2;
 mod fault;
+mod ipc;
 mod klog;
 mod ktest;
 mod net;
@@ -160,6 +161,9 @@ extern "C" fn _start() -> ! {
     // buffer and the process registry's node.
     klog::console_init();
     proc::warm_up();
+    // The IPC channel table: one permanent node before any ktest
+    // baseline, the way the process registry does.
+    ipc::warm_up();
 
     // The block device: the ext2 backend (phase 5, part 2) reads the
     // primary IDE drive. Probed before any ktest baseline - the result

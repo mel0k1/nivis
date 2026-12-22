@@ -94,6 +94,12 @@ pub mod number {
     pub const OPENAT: u64 = 257;
     pub const EXIT: u64 = 60;
     pub const EXIT_GROUP: u64 = 231;
+    /// Private nivis calls, past the Linux table. Linux x86-64 stops
+    /// in the 400s; the 1024+ block belongs to the flake: the IPC
+    /// surface off-frame rays speak, calls no Linux binary sends.
+    pub const NIVIS_IPC_SEND: u64 = 1024;
+    /// The owner's receive on a channel; blocks by yielding.
+    pub const NIVIS_IPC_RECV: u64 = 1025;
 }
 
 /// Address families and socket kinds of `socket`, Linux encoding.
@@ -212,6 +218,8 @@ mod tests {
         assert_eq!(super::arch::ARCH_SET_FS, 0x1002);
         assert_eq!(super::number::EXIT, 60);
         assert_eq!(super::number::EXIT_GROUP, 231);
+        assert_eq!(super::number::NIVIS_IPC_SEND, 1024);
+        assert_eq!(super::number::NIVIS_IPC_RECV, 1025);
         assert_eq!(super::number::KILL, 62);
         assert_eq!(super::number::TGKILL, 234);
         assert_eq!(super::sig_how::SIG_BLOCK, 0);

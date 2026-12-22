@@ -46,6 +46,7 @@ use nivis_core::frame::idt::TrapFrame;
 use nivis_core::mm::paging::{Flags, Mapper};
 use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
+use crate::ipc;
 use crate::klog;
 use crate::proc::{self, Fd};
 use crate::sched;
@@ -157,6 +158,10 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         // only shape this kernel has, so a timer has nothing to trip.
         number::SETITIMER => 0,
         number::GETTID => sched::current_id() as i64,
+        // Private nivis calls, past the Linux table: the IPC surface
+        // off-frame rays speak. No Linux binary sends these numbers.
+        number::NIVIS_IPC_SEND => ipc::sys_ipc_send(frame),
+        number::NIVIS_IPC_RECV => ipc::sys_ipc_recv(frame),
         number::SENDFILE => sys_sendfile(frame),
         number::EXIT | number::EXIT_GROUP => {
             // Socket state outlives the fd table's drop: the registry

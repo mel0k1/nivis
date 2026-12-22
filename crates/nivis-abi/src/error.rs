@@ -55,6 +55,9 @@ pub enum AbiError {
     BadFileDescriptor = 9,
     /// Function not implemented (ENOSYS).
     NotImplemented = 38,
+    /// Permission denied (EACCES): the IPC channel is not this
+    /// task's to use.
+    AccessDenied = 13,
 }
 
 impl AbiError {

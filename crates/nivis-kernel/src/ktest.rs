@@ -38,7 +38,7 @@ use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_
 
 use crate::banner::BootInfo;
 use crate::vfs::{self, FileType};
-use crate::{ext2, klog, net, pmem, proc, ramfs, sched, user, vmem};
+use crate::{ext2, ipc, klog, net, pmem, proc, ramfs, sched, user, vmem};
 
 /// The first user program, built by the kernel crate's build step and
 /// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
@@ -47,7 +47,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 58] = [
+const CHECKS: [Check; 60] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -105,6 +105,8 @@ const CHECKS: [Check; 58] = [
     ("net-arp-resolve", check_net_arp_resolve),
     ("net-icmp-echo", check_net_icmp_echo),
     ("net-busybox-wget", check_net_busybox_wget),
+    ("ipc-roundtrip", check_ipc_roundtrip),
+    ("ipc-rights", check_ipc_rights),
     ("sched-no-leak", check_sched_no_leak),
 ];
 
@@ -1337,6 +1339,78 @@ fn check_net_busybox_wget(_info: &BootInfo) -> bool {
     };
     let cleaned = vfs::unlink(WGET_PATH).is_ok();
     fetched.as_deref() == Some(WGET_BODY.as_bytes()) && cleaned
+}
+
+// ---- phase 7: the ipc ray ----
+
+/// The ipc roundtrip's worker: blocks on the request channel,
+/// answers through the answer channel. The arg is the request
+/// channel id; the answer id rides the static below.
+extern "C" fn ipc_worker(arg: u64) {
+    let request = arg;
+    let answer = IPC_ANSWER.load(Ordering::Relaxed);
+    let deadline = sched::ticks() + (5 * sched::TICK_HZ);
+    if let Some(message) = ipc::kernel_recv(request, deadline)
+        && message == b"ping".to_vec()
+    {
+        let sent = ipc::kernel_send(answer, b"pong".to_vec());
+        IPC_PONG.store(sent, Ordering::Relaxed);
+    }
+    sched::yield_now();
+}
+
+static IPC_ANSWER: AtomicU64 = AtomicU64::new(0);
+static IPC_PONG: AtomicBool = AtomicBool::new(false);
+
+/// A channel round-trip across a real task boundary: the frame drops
+/// a message into one channel, a task blocked on it takes it and
+/// answers through the second channel - the FIFO, the blocking recv
+/// and the ownership table all working together, every byte handed
+/// back before the check ends.
+fn check_ipc_roundtrip(_info: &BootInfo) -> bool {
+    let answer = ipc::create(sched::current_id());
+    let request = ipc::create(sched::current_id());
+    IPC_ANSWER.store(answer, Ordering::Relaxed);
+    IPC_PONG.store(false, Ordering::Relaxed);
+    let Ok(worker) = sched::spawn("ipc-worker", ipc_worker, request) else {
+        ipc::release(request);
+        ipc::release(answer);
+        return false;
+    };
+    let sent = ipc::kernel_send(request, b"ping".to_vec());
+    let joined = sched::join(worker).is_ok();
+    let reply =
+        ipc::kernel_recv(answer, sched::ticks() + (5 * sched::TICK_HZ)) == Some(b"pong".to_vec());
+    ipc::release(request);
+    ipc::release(answer);
+    sent && joined && reply && IPC_PONG.load(Ordering::Relaxed)
+}
+
+/// The foreign task's verdict on the rights check, filed for the
+/// ktest to read.
+static IPC_FOREIGN_REFUSED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn ipc_foreign(arg: u64) {
+    let channel = arg;
+    let refused = ipc::ensure_access(channel, sched::current_id()).is_err();
+    IPC_FOREIGN_REFUSED.store(refused, Ordering::Relaxed);
+    sched::yield_now();
+}
+
+/// The rights the frame checks before any channel operation: the
+/// owner passes, a foreign task - the worker above, a different task
+/// id by construction - is refused the exact predicate the syscalls
+/// enforce as EACCES.
+fn check_ipc_rights(_info: &BootInfo) -> bool {
+    let channel = ipc::create(sched::current_id());
+    let Ok(worker) = sched::spawn("ipc-foreign", ipc_foreign, channel) else {
+        ipc::release(channel);
+        return false;
+    };
+    let joined = sched::join(worker).is_ok();
+    let owner_ok = ipc::ensure_access(channel, sched::current_id()).is_ok();
+    ipc::release(channel);
+    joined && owner_ok && IPC_FOREIGN_REFUSED.load(Ordering::Relaxed)
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {
