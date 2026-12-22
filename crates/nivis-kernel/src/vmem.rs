@@ -242,6 +242,15 @@ pub fn heap_used() -> Option<usize> {
     KERNEL_HEAP.lock().as_ref().map(FreeListHeap::used_bytes)
 }
 
+/// The heap's live-block histogram and free-list length, for the
+/// no-leak check's failure report.
+pub fn heap_live_diagnosis() -> Option<([usize; 11], usize)> {
+    KERNEL_HEAP
+        .lock()
+        .as_ref()
+        .map(|heap| heap.live_diagnosis())
+}
+
 /// Bytes inside live blocks, headers and padding included.
 pub fn heap_allocated() -> Option<usize> {
     KERNEL_HEAP

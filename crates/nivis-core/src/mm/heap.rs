@@ -137,6 +137,50 @@ impl FreeListHeap {
         self.storage.len()
     }
 
+    /// The live-block diagnosis the leak hunt needs: how many blocks
+    /// sit in each size class (block sizes are multiples of the 16-byte
+    /// header: 16, 32, 48, 64, 96, 128, 256, 512, 1024, 4096, and
+    /// everything bigger), plus how long the free list is. Blocks lie
+    /// end to end through the region, so a straight walk classifies
+    /// every one of them.
+    pub fn live_diagnosis(&self) -> ([usize; 11], usize) {
+        let mut free_count = 0usize;
+        let mut free_list = self.free_head;
+        let mut free_offsets = [false; 4096];
+        while free_list != END && (free_list / HEADER) < 4096 {
+            free_offsets[free_list / HEADER] = true;
+            free_count += 1;
+            free_list = self.read_word(free_list + 8);
+        }
+        let mut classes = [0usize; 11];
+        let mut at = 0usize;
+        while at < self.storage.len() {
+            let block_size = self.read_word(at);
+            if block_size == 0 || block_size > self.storage.len() - at {
+                break; // a walk off the rails: the diagnosis stops here
+            }
+            let index = match block_size {
+                16 => 0,
+                32 => 1,
+                48 => 2,
+                64 => 3,
+                96 => 4,
+                128 => 5,
+                256 => 6,
+                512 => 7,
+                1024 => 8,
+                4096 => 9,
+                _ => 10,
+            };
+            let slot = at / HEADER;
+            if slot < 4096 && !free_offsets[slot] {
+                classes[index] += 1;
+            }
+            at += block_size;
+        }
+        (classes, free_count)
+    }
+
     /// Takes a block for `layout`, first fit over the address-ordered
     /// free list.
     pub fn alloc(&mut self, layout: Layout) -> Result<*mut u8, HeapError> {

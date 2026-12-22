@@ -1686,6 +1686,10 @@ fn check_fetch_panel(_info: &BootInfo) -> bool {
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {
+    // Quiesce first: a yield lands the sweep, and any remains whose
+    // release raced the last join land here. The comparison below is
+    // then against a settled machine, not a mid-teardown one.
+    sched::yield_now();
     // Every spawned thread joined and every stack swept: the heap is
     // back at its boot baseline and the frame allocator untouched.
     // A failure journals the actuals - the delta is the diagnosis.
@@ -1703,6 +1707,26 @@ fn check_sched_no_leak(_info: &BootInfo) -> bool {
             HEAP_BASE_USED.load(Ordering::Relaxed) as usize,
             HEAP_BASE_ALLOCATED.load(Ordering::Relaxed) as usize
         );
+        // The live-block histogram: which size class carries the stray
+        // block. Classes are block sizes 16/32/48/64/96/128/256/512/
+        // 1024/4096/other; the last number is the free-list length.
+        if let Some((classes, free)) = vmem::heap_live_diagnosis() {
+            klog!(
+                "[ktest] heap live blocks: 16:{} 32:{} 48:{} 64:{} 96:{} 128:{} 256:{} 512:{} 1024:{} 4096:{} other:{} free:{}",
+                classes[0],
+                classes[1],
+                classes[2],
+                classes[3],
+                classes[4],
+                classes[5],
+                classes[6],
+                classes[7],
+                classes[8],
+                classes[9],
+                classes[10],
+                free
+            );
+        }
     }
     if !frames_ok {
         let free = pmem::with_pmm(|bitmap, _, _| bitmap.free_count());
