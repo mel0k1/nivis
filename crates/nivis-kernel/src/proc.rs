@@ -165,9 +165,11 @@ fn vec_of_console() -> Vec<Option<Fd>> {
     ]
 }
 
-/// Lowest free descriptor slot at or above 3.
+/// Lowest free descriptor slot, from 0: POSIX hands out the minimum,
+/// and shells lean on it - ash closes fd 0 before a redirect and
+/// expects the next open to land exactly there.
 pub fn next_fd(proc: &Proc) -> Option<usize> {
-    (3..MAX_FDS).find(|&slot| proc.fds.get(slot).is_none_or(|entry| entry.is_none()))
+    (0..MAX_FDS).find(|&slot| proc.fds.get(slot).is_none_or(|entry| entry.is_none()))
 }
 
 #[cfg(test)]

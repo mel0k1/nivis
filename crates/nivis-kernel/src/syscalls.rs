@@ -236,7 +236,12 @@ fn tgkill(frame: &TrapFrame) -> i64 {
 /// delivers at once: the handler exits the caller with that signal's
 /// status instead of returning a number the process will never read.
 fn sys_rt_sigprocmask(frame: &TrapFrame) -> i64 {
-    let (how, set_ptr, oldset_ptr, size) = (frame.rdi, frame.rsi, frame.rdx, frame.rcx);
+    // Arg4 rides r10, not rcx: the syscall instruction parks the
+    // return address in rcx and the flags in r11 - the register that
+    // looks like arg4 is neither. The fork child of every shell pays
+    // for this one first, the moment musl blocks signals around its
+    // redirects.
+    let (how, set_ptr, oldset_ptr, size) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
     if size != 8 {
         return neg(AbiError::InvalidArgument);
     }
@@ -634,9 +639,11 @@ fn insert_fd(fd: usize, opened: Fd) {
 /// goes. Closing an open descriptor twice is a clean EBADF.
 fn sys_close(frame: &TrapFrame) -> i64 {
     let fd = frame.rdi as usize;
-    if fd < 3 {
-        return 0;
-    }
+    // The console triplet closes like anything else: POSIX reuses the
+    // lowest free descriptor, and shells lean on it - ash closes fd 0
+    // before a redirect and expects the next open to land exactly
+    // there. A process that closed its console and reads it gets the
+    // honest EBADF.
     // A socket's kernel state (buffers, the registry slot) must go
     // home before the descriptor disappears: the heap baseline the
     // closing checks compare counts those bytes.
@@ -822,10 +829,13 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
 
     let start = if fixed {
         // The heap manager guards its trimmed break region with a
-        // PROT_NONE fixed mapping - the floor is the image's end, not
-        // the live break, so freed heap pages stay reachable by design.
+        // PROT_NONE fixed mapping, and grows its own arena by fixed
+        // mappings right past the break - the floor is the image's
+        // end (brk_floor), not a blanket 16 MiB line: musl's
+        // allocator legitimately maps at brk-class addresses the
+        // moment a shell's arena outgrows the break. The stack base
+        // stays the ceiling.
         let ok = addr % FRAME_SIZE == 0
-            && addr >= MMAP_FLOOR
             && addr >= brk_floor
             && addr.checked_add(span).is_some_and(|end| end <= stack_base);
         if !ok {
@@ -853,6 +863,16 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
     let mut mapper = Mapper::at_root(&mut backend, sched::current_space());
     let mut mapped: Vec<u64> = Vec::new();
     for page in (start..start + span).step_by(FRAME_SIZE as usize) {
+        // MAP_FIXED replaces: whatever the range mapped goes home
+        // first, the way Linux decommits - the heap manager's
+        // PROT_NONE guard lands on live brk pages and expects them
+        // gone, not a double-map refusal.
+        if fixed
+            && let Ok(old) = mapper.translate(VirtAddr::new(page))
+            && mapper.unmap_frame(VirtAddr::new(page)).is_ok()
+        {
+            user::free_frame(old.as_u64() / FRAME_SIZE);
+        }
         let Ok(new) = user::alloc_frame() else {
             rollback(&mut mapper, &mut mapped);
             return neg(AbiError::OutOfMemory);
@@ -980,12 +1000,25 @@ fn sys_wait4(frame: &TrapFrame) -> i64 {
 
 /// `munmap(addr, len)`: give the pages and their frames back.
 fn sys_munmap(frame: &TrapFrame) -> i64 {
-    let (addr, len) = (frame.rdi, frame.rdx);
+    // Arg2 is rsi: the same register family lesson rt_sigprocmask
+    // paid for - counting arguments off the TrapFrame fields by eye
+    // puts len one slot to the right, and every munmap answers
+    // EINVAL with len zero.
+    let (addr, len) = (frame.rdi, frame.rsi);
     if addr % FRAME_SIZE != 0 || len == 0 {
         return neg(AbiError::InvalidArgument);
     }
     let span = len.next_multiple_of(FRAME_SIZE);
-    if addr < MMAP_FLOOR
+    // The same floor the fixed mmap speaks: the image's end, not a
+    // blanket line - the heap manager unmaps its trimmed break guard
+    // and its own arena pieces, both at brk-class addresses.
+    // Unmapped pages inside the range unmap as nothing, the Linux
+    // way.
+    let layout = proc::with(sched::current_id(), |p| p.brk_floor);
+    let Some(brk_floor) = layout else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    if addr < brk_floor
         || addr
             .checked_add(span)
             .is_none_or(|end| end > user::mmap_region_top())
@@ -1036,6 +1069,29 @@ fn sys_brk(frame: &TrapFrame) -> i64 {
         if want > cur {
             let hhdm = crate::vmem::hhdm_offset();
             for page in (grow_from..grow_to).step_by(FRAME_SIZE as usize) {
+                // Growth may land on a page the heap manager
+                // decommitted with a PROT_NONE fixed mapping - the
+                // Linux brk re-commits it: same frame, rights back to
+                // writable, contents zeroed. A plain map would be a
+                // double-map refusal and the break would never grow
+                // past the first decommit.
+                if let Ok(existing) = mapper.translate(VirtAddr::new(page))
+                    && mapper
+                        .merge_flags(
+                            VirtAddr::new(page),
+                            Flags::USER.union(Flags::WRITABLE).union(Flags::NO_EXECUTE),
+                        )
+                        .is_ok()
+                {
+                    if let Ok(bytes) = nivis_core::frame::phys_slice_mut::<u8>(
+                        addr_of_frame(existing.as_u64() / FRAME_SIZE),
+                        FRAME_SIZE as usize,
+                        hhdm,
+                    ) {
+                        bytes.fill(0);
+                    }
+                    continue;
+                }
                 let Some(new) = user::alloc_frame().ok() else {
                     ok = false;
                     break;
