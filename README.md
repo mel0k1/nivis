@@ -26,18 +26,20 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - динамическая линковка: ET_DYN/PIE, загрузчик читает PT_INTERP, маппит ld.so через VFS рядом со стеком и отдаёт ему auxv (AT_BASE/AT_PHDR/AT_ENTRY/AT_EXECFN/AT_RANDOM); musl и динамический busybox (Alpine) работают с ext2-диска, libc за симлинком
 - Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`mprotect`/`munmap` (mmap - и file-backed), `stat`/`lstat`/`fstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, `kill`/`tgkill`/`rt_sigprocmask`
 - virtio: virtio-blk (PCI legacy, DMA, bounce-буферы) как второй диск - ext2 монтируется и с него; virtio-net + свой стек TCP/IP (Ethernet/ARP/IPv4/ICMP/UDP/DHCP, TCP-клиент)
-- socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` для AF_INET; ядро получает адрес по DHCP от slirp, busybox `wget` скачивает файл с HTTP-сервера хоста
+- socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` для AF_INET; адрес по DHCP от slirp, busybox `wget` скачивает файл с HTTP-сервера хоста
+- сеть вне кадра: сетевой стек собирается и как часть ядра, и как пользовательский процесс `netd` (флаг `NIVIS_NET=in|off`, по умолчанию off) - один и тот же код, два транспорта вызова (прямой и сообщения через IPC-каналы с правами); busybox `wget` работает в обеих позициях
 - procfs: `/proc` смонтирован в VFS, `ls /proc` читается, `/proc/self/cmdline` и `/proc/self/status` (Name/State/Pid/PPid) генерируются из реестра процессов
 - сигналы: доставка по default action - terminate-набор убивает процесс, `wait4` отдаёт номер сигнала; маска через `rt_sigprocmask` (SIGKILL/SIGSTOP неперехватываемы), SIGSEGV из page fault убивает процесс вместо паники ядра
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
-- ktest: 58 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку
+- ktest: 61 проверка в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
 
 ```bash
 git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
-make run    # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest  # 58 проверок, код выхода 33 или 35
+make run           # shell busybox в QEMU, выход: Ctrl-A, X
+make ktest         # 61 проверка, код выхода 33 или 35
+make ktest NET=in  # то же со стеком сети в кадре
 ```
 
 Нужен Rust (версия пинется в rust-toolchain.toml), для запуска - qemu-system-x86, xorriso и e2fsprogs.
@@ -68,6 +70,8 @@ make ktest  # 58 проверок, код выхода 33 или 35
 crates/
 ├── nivis-core/    # кадр + mm-луч: serial, framebuffer, IDT/GDT, PIC/PIT, аллокаторы, пейджинг
 ├── nivis-abi/     # номера syscall, errno и флаги из Linux ABI
+├── nivis-user/    # ring-3 фиксатор ktest: hello/segv через syscall
+├── nivis-netd/    # сетевой луч вне кадра: тот же стек как ring-3 процесс (NIVIS_NET=off)
 └── nivis-kernel/  # бинарник ядра: boot, vfs, ramfs, процессы, планировщик, syscalls, ktest
 boot/              # конфиги меню Limine
 scripts/           # get-limine.sh, get-busybox.sh, mkiso.sh, mkext2.sh
