@@ -53,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 73] = [
+const CHECKS: [Check; 74] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -79,6 +79,7 @@ const CHECKS: [Check; 73] = [
     ("sched-sleep-wake", check_sched_sleep_wake),
     ("sched-stack-integrity", check_sched_stack_integrity),
     ("user-elf-run", check_user_elf_run),
+    ("exec-nonelf", check_exec_nonelf),
     ("ramfs-populate", check_ramfs_populate),
     ("ramfs-read", check_ramfs_read),
     ("vfs-resolve", check_vfs_resolve),
@@ -712,11 +713,49 @@ fn check_user_elf_run(_info: &BootInfo) -> bool {
     matches!(sched::join(id), Ok(0))
 }
 
+/// `execve` of bytes that are not an executable must answer ENOEXEC,
+/// never fault the kernel. Two shapes live here, the ones the loader
+/// once panicked on: a file too short to carry the ELF type word, and
+/// an honest-looking header whose `e_phoff` runs past the buffer, even
+/// by way of an integer wrap. Both go through the real `run_elf` path,
+/// so the refusal rides the same error the shell's exec reports.
+fn check_exec_nonelf(_info: &BootInfo) -> bool {
+    const TINY: &[u8] = b"#!sh\n";
+    let Ok(node) = vfs::resolve_or_create("/tmp/not-an-elf") else {
+        return false;
+    };
+    if node.write_at(0, TINY) != Ok(TINY.len()) {
+        return false;
+    }
+    if run_elf("/tmp/not-an-elf", &["not-an-elf"]).is_ok() {
+        return false;
+    }
+    let mut lying = vec![0u8; 64];
+    lying[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    lying[4] = 2;
+    lying[5] = 1;
+    lying[16..18].copy_from_slice(&2u16.to_le_bytes());
+    lying[18..20].copy_from_slice(&62u16.to_le_bytes());
+    lying[54..56].copy_from_slice(&56u16.to_le_bytes());
+    lying[56..58].copy_from_slice(&4u16.to_le_bytes());
+    lying[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    let Ok(node) = vfs::resolve_or_create("/tmp/lying-phoff") else {
+        return false;
+    };
+    if node.write_at(0, &lying) != Ok(lying.len()) {
+        return false;
+    }
+    let refused = run_elf("/tmp/lying-phoff", &["lying-phoff"]).is_err();
+    // The probes must not register as leaks: the files go home, the
+    // way every allocating check hands its bytes back.
+    let tidied = vfs::unlink("/tmp/not-an-elf").is_ok() && vfs::unlink("/tmp/lying-phoff").is_ok();
+    refused && tidied
+}
+
 // ---- phase 4, part 2: ramfs and the first real programs ----
 
 /// The motd the ISO carries; the read check compares against it.
 const MOTD: &str = "nivis ramfs: phase 4 part 2\n";
-
 /// Raises `argv` from the ELF at `path` through the VFS and joins it.
 ///
 /// The registry entry is created before the task joins the rotation -

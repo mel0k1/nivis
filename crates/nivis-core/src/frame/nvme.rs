@@ -254,8 +254,10 @@ pub unsafe fn init(frames: &[u64], hhdm: u64, bar: u64) -> Result<&'static str, 
 
     let cap = mmio_read64(bar, REG_CAP);
     let dstrd = (cap >> 32) & 0xF;
-    let mqes = (cap & 0xFFFF) as u16 + 1;
-    if mqes < ADMIN_QSIZE || mqes < IO_QSIZE {
+    // MQES is the 0-based maximum queue size; +1 could wrap a u16 when
+    // the controller advertises 0xFFFF, so the arithmetic rides u64.
+    let mqes = (cap & 0xFFFF) + 1;
+    if mqes < u64::from(ADMIN_QSIZE) || mqes < u64::from(IO_QSIZE) {
         return Err(NvmeError::BadRegisters);
     }
 

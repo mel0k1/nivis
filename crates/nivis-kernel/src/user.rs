@@ -243,7 +243,10 @@ fn load_into(
 ) -> Result<UserImage, UserError> {
     // The program itself: ET_EXEC at its own fixed addresses, ET_DYN
     // (PIE) slid to the image floor. One mapping loop serves both - the
-    // base is the only difference.
+    // base is the only difference. The header gate comes first: the
+    // type word at byte 16 is read below, and a file the header would
+    // refuse must answer ENOEXEC, not fault the kernel.
+    header(bytes)?;
     let base = if le_u16(bytes, 16) == ELF_ET_DYN {
         ET_DYN_BASE
     } else {
@@ -265,7 +268,10 @@ fn load_into(
     let app_entry = entry;
     if let Some(interp) = interp_path(bytes) {
         let interp_bytes = crate::vfs::read_file(&interp).ok_or(UserError::InvalidImage)?;
-        if le_u16(&interp_bytes, 16) != ELF_ET_DYN || interp_path(&interp_bytes).is_some() {
+        if header(&interp_bytes).is_err()
+            || le_u16(&interp_bytes, 16) != ELF_ET_DYN
+            || interp_path(&interp_bytes).is_some()
+        {
             // ld.so itself never carries an interpreter; refusing here
             // keeps a malicious PT_INTERP from recursing forever.
             return Err(UserError::InvalidImage);
@@ -469,7 +475,12 @@ fn map_segments(
     let phentsize = le_u16(bytes, 54);
     let phnum = le_u16(bytes, 56) as usize;
 
-    if phentsize != 56 || phoff + phnum * 56 > bytes.len() {
+    if phentsize != 56
+        || phoff
+            .checked_add(phnum * 56)
+            .filter(|&end| end <= bytes.len())
+            .is_none()
+    {
         return Err(UserError::InvalidImage);
     }
 
@@ -593,16 +604,19 @@ fn map_segments(
 }
 
 /// Reads and validates the ELF identification and class fields.
-/// Static (ET_EXEC) and dynamic (ET_DYN) images both pass.
+/// Static (ET_EXEC) and dynamic (ET_DYN) images both pass. The length
+/// gate comes first: the type and machine words are read below, and a
+/// file too short to carry them must answer InvalidImage, not fault.
 fn header(bytes: &[u8]) -> Result<(), UserError> {
-    let kind = le_u16(bytes, 16);
     if bytes.len() < 64
         || bytes[0..4] != ELF_MAGIC
         || bytes[4] != ELF_CLASS_64
         || bytes[5] != ELF_DATA_LE
-        || (kind != ELF_ET_EXEC && kind != ELF_ET_DYN)
-        || le_u16(bytes, 18) != ELF_EM_X86_64
     {
+        return Err(UserError::InvalidImage);
+    }
+    let kind = le_u16(bytes, 16);
+    if (kind != ELF_ET_EXEC && kind != ELF_ET_DYN) || le_u16(bytes, 18) != ELF_EM_X86_64 {
         return Err(UserError::InvalidImage);
     }
     Ok(())
@@ -619,11 +633,14 @@ pub fn elf_type(bytes: &[u8]) -> Option<u64> {
 /// it - `/lib/ld-musl-x86_64.so.1` for the musl userland. None for a
 /// static image.
 pub fn interp_path(bytes: &[u8]) -> Option<String> {
-    let phoff = le_u64(bytes, 32) as usize;
-    let phnum = le_u16(bytes, 56) as usize;
-    if header(bytes).is_err() || phoff + phnum * 56 > bytes.len() {
+    if header(bytes).is_err() {
         return None;
     }
+    let phoff = le_u64(bytes, 32) as usize;
+    let phnum = le_u16(bytes, 56) as usize;
+    phoff
+        .checked_add(phnum * 56)
+        .filter(|&end| end <= bytes.len())?;
     (0..phnum)
         .filter_map(|index| {
             let ph = phoff + index * 56;
@@ -643,8 +660,18 @@ pub fn interp_path(bytes: &[u8]) -> Option<String> {
 /// every PT_LOAD, page-rounded up - the reservation an interpreter
 /// needs below the stack.
 fn image_span(bytes: &[u8]) -> u64 {
+    if bytes.len() < 64 {
+        return 0;
+    }
     let phoff = le_u64(bytes, 32) as usize;
     let phnum = le_u16(bytes, 56) as usize;
+    if phoff
+        .checked_add(phnum * 56)
+        .filter(|&end| end <= bytes.len())
+        .is_none()
+    {
+        return 0;
+    }
     (0..phnum)
         .filter(|&index| le_u32(bytes, phoff + index * 56) == PT_LOAD)
         .map(|index| {
@@ -662,9 +689,16 @@ fn image_span(bytes: &[u8]) -> u64 {
 /// to a file offset by the load's own congruence.
 pub fn dynamic_needed(bytes: &[u8]) -> Vec<String> {
     let mut needed = Vec::new();
+    if header(bytes).is_err() {
+        return needed;
+    }
     let phoff = le_u64(bytes, 32) as usize;
     let phnum = le_u16(bytes, 56) as usize;
-    if header(bytes).is_err() || phoff + phnum * 56 > bytes.len() {
+    if phoff
+        .checked_add(phnum * 56)
+        .filter(|&end| end <= bytes.len())
+        .is_none()
+    {
         return needed;
     }
     // The PT_DYNAMIC's file range, when there is one.
@@ -1088,6 +1122,45 @@ mod tests {
         dyn_image[16..18].copy_from_slice(&3u16.to_le_bytes());
         assert!(header(&dyn_image).is_ok());
         assert_eq!(elf_type(&dyn_image), Some(ELF_ET_DYN));
+    }
+
+    /// Malformed images must answer `None` / empty, never fault: the
+    /// loader's helpers read header fields before the header itself is
+    /// trusted, so a lying `e_phoff` must not turn into an out-of-range
+    /// index. Every case below once indexed past the buffer.
+    #[test]
+    fn malformed_images_refuse_without_faulting() {
+        // A file too short to carry the type word at byte 16: the
+        // `execve` of any small non-ELF file used to panic here.
+        assert_eq!(interp_path(&[0x7f, b'E', b'L', b'F']), None);
+        assert_eq!(elf_type(&[0x7f, b'E', b'L', b'F']), None);
+        assert!(dynamic_needed(&[0x7f, b'E', b'L', b'F']).is_empty());
+        assert_eq!(image_span(&[0x7f, b'E', b'L', b'F']), 0);
+        // An honest header whose `e_phoff` runs past the file, and one
+        // that wraps the address space when the table size is added.
+        let mut image = vec![0u8; 64];
+        image[0..4].copy_from_slice(&ELF_MAGIC);
+        image[4] = ELF_CLASS_64;
+        image[5] = ELF_DATA_LE;
+        image[16..18].copy_from_slice(&ELF_ET_EXEC.to_le_bytes());
+        image[18..20].copy_from_slice(&62u16.to_le_bytes());
+        image[54..56].copy_from_slice(&56u16.to_le_bytes());
+        image[56..58].copy_from_slice(&4u16.to_le_bytes());
+        let mut runaway = image.clone();
+        runaway[32..40].copy_from_slice(&(image.len() as u64 + 64).to_le_bytes());
+        assert_eq!(header(&runaway), Ok(()));
+        assert_eq!(interp_path(&runaway), None);
+        assert!(dynamic_needed(&runaway).is_empty());
+        assert_eq!(image_span(&runaway), 0);
+        let mut wrapping = image.clone();
+        wrapping[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(interp_path(&wrapping), None);
+        assert!(dynamic_needed(&wrapping).is_empty());
+        assert_eq!(image_span(&wrapping), 0);
+        // The header itself lies about the ELF class: still no fault.
+        let mut wrong_class = runaway;
+        wrong_class[4] = 1;
+        assert_eq!(interp_path(&wrong_class), None);
     }
 
     /// A crafted dynamic image: header, PT_LOAD covering everything at
