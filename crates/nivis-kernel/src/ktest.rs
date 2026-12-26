@@ -53,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 74] = [
+const CHECKS: [Check; 77] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -126,6 +126,9 @@ const CHECKS: [Check; 74] = [
     ("nvme-identify", check_nvme_identify),
     ("nvme-read", check_nvme_read),
     ("ext2-nvme-mount", check_ext2_nvme_mount),
+    ("ahci-identify", check_ahci_identify),
+    ("ahci-read", check_ahci_read),
+    ("ext2-ahci-mount", check_ext2_ahci_mount),
     ("fetch-panel", check_fetch_panel),
     ("sched-no-leak", check_sched_no_leak),
 ];
@@ -1688,6 +1691,40 @@ fn check_ext2_nvme_mount(_info: &BootInfo) -> bool {
     let listing =
         vfs::resolve("/mnt-nvme/lost+found").is_ok_and(|node| node.kind() == FileType::Dir);
     vfs::unmount("/mnt-nvme").is_ok() && motd && listing
+}
+
+// ---- phase 10, part 3: AHCI, the SATA controller real machines boot from ----
+
+/// The HBA answered IDENTIFY through its PRDT: a sane sector count
+/// means the DMA data landed in the staging page.
+fn check_ahci_identify(_info: &BootInfo) -> bool {
+    nivis_core::frame::ahci_sectors().is_some_and(|sectors| sectors > 0)
+}
+
+/// Sector reads through the PRDT path: the ext2 superblock's sector
+/// carries the magic at +56 (byte 1080 of the filesystem).
+fn check_ahci_read(_info: &BootInfo) -> bool {
+    let mut sector = [0u8; 512];
+    let read = nivis_core::frame::ahci_read_sectors(2, 1, &mut sector);
+    read.is_ok() && u16::from_le_bytes([sector[56], sector[57]]) == 0xEF53
+}
+
+/// The ext2 backend mounts from the AHCI disk: the fixture's motd
+/// byte-exact through the VFS. Unmounted afterwards, the way the NVMe
+/// check leaves its mount.
+fn check_ext2_ahci_mount(_info: &BootInfo) -> bool {
+    let Ok(fs) = ext2::Ext2Fs::mount_backend(ext2::Backend::Ahci) else {
+        klog!("[ktest] ext2-ahci superblock refused");
+        return false;
+    };
+    if vfs::mount("/mnt-ahci", fs).is_err() {
+        return false;
+    }
+    let motd =
+        vfs::read_file("/mnt-ahci/etc/motd").is_some_and(|bytes| bytes == EXT2_MOTD.as_bytes());
+    let listing =
+        vfs::resolve("/mnt-ahci/lost+found").is_ok_and(|node| node.kind() == FileType::Dir);
+    vfs::unmount("/mnt-ahci").is_ok() && motd && listing
 }
 
 // ---- phase 10, part 1: the fetch panel ----

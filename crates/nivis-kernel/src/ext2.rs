@@ -34,7 +34,9 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use nivis_core::frame::{AtaError, NvmeError, VirtioError, ata_read_sectors, virtio_blk_read};
+use nivis_core::frame::{
+    AhciError, AtaError, NvmeError, VirtioError, ata_read_sectors, virtio_blk_read,
+};
 
 use crate::vfs::{DT_UNKNOWN, FileSystem, FileType, VfsError, VfsNode, dirent_type, write_dirent};
 
@@ -50,6 +52,9 @@ pub enum Backend {
     /// The probed NVMe controller, PRP reads through the HHDM. The
     /// backend real machines carry first - phase 10, part 2.
     Nvme,
+    /// The probed AHCI HBA, DMA through one PRDT page. Phase 10,
+    /// part 3 - the SATA controller the machine boots from.
+    Ahci,
 }
 
 /// Inode number of the root directory; ext2 fixes it.
@@ -626,7 +631,6 @@ impl VfsNode for Ext2Node {
     }
 }
 
-/// Reads `bytes` starting at device byte `offset` through the ATA
 /// Reads `bytes` starting at device byte `offset` through the chosen
 /// backend, looping in bounded bursts. `offset` must land on a sector;
 /// `bytes` need not - the tail comes from a whole-sector read and is
@@ -636,7 +640,14 @@ fn read_bytes(offset: u64, bytes: usize, backend: Backend) -> Result<Vec<u8>, Vf
     let mut done = 0usize;
     while done < bytes {
         let remaining = bytes - done;
-        let sectors = remaining.div_ceil(SECTOR).clamp(1, MAX_BURST);
+        // The AHCI driver stages through one 4 KiB PRDT page - eight
+        // sectors per call, the shape its fixture pins. The other
+        // backends carry the frame's own burst bound.
+        let cap = match backend {
+            Backend::Ahci => MAX_BURST / 2,
+            _ => MAX_BURST,
+        };
+        let sectors = remaining.div_ceil(SECTOR).clamp(1, cap);
         let lba = offset / SECTOR as u64 + (done / SECTOR) as u64;
         let mut raw = vec![0u8; sectors * SECTOR];
         let result = match backend {
@@ -653,6 +664,11 @@ fn read_bytes(offset: u64, bytes: usize, backend: Backend) -> Result<Vec<u8>, Vf
             Backend::VirtioBlk => match virtio_blk_read(lba, sectors, &mut raw) {
                 Ok(()) => Ok(()),
                 Err(VirtioError::NoDevice) => Err(VfsError::NotFound),
+                Err(_) => Err(VfsError::Io),
+            },
+            Backend::Ahci => match nivis_core::frame::ahci_read_sectors(lba, sectors, &mut raw) {
+                Ok(()) => Ok(()),
+                Err(AhciError::NoDevice) => Err(VfsError::NotFound),
                 Err(_) => Err(VfsError::Io),
             },
         };

@@ -27,13 +27,14 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - исполнение кривых файлов: `execve` пустого или битого файла отвечает ENOEXEC, а не паникой - загрузчик проверяет длину и таблицу program headers до первого чтения за границей
 - Linux ABI: `read`/`write`/`writev`, `open`/`openat`/`close`, `lseek`, `getdents64`, `brk`/`mmap`/`mprotect`/`munmap` (mmap - и file-backed), `stat`/`lstat`/`fstat`, `dup2`, `fcntl`, `chdir`/`getcwd`, `uname`, `arch_prctl`, `fork`/`wait4`, `execve`, `kill`/`tgkill`/`rt_sigprocmask`
 - virtio: virtio-blk (PCI legacy, DMA, bounce-буферы) как второй диск - ext2 монтируется и с него; virtio-net + свой стек TCP/IP (Ethernet/ARP/IPv4/ICMP/UDP/DHCP, TCP-клиент)
+- хранилище реального железа: NVMe (админ+I/O-пары, PRP-чтения через HHDM) и AHCI (SATA через HBA: PRDT с 16-байтными элементами, PCI MMIO-окно мимо HHDM) - ext2 монтируется с каждого из четырёх дисков: ATA, virtio-blk, NVMe, AHCI; живые `storage:`-строки всех четырёх в fetch
 - socket ABI: `socket`/`connect`/`bind`/`sendto`/`recvfrom`/`getsockopt`/`sendfile`/`poll`/`clock_gettime` для AF_INET; адрес по DHCP от slirp, busybox `wget` скачивает файл с HTTP-сервера хоста
 - сеть вне кадра: сетевой стек собирается и как часть ядра, и как пользовательский процесс `netd` (флаг `NIVIS_NET=in|off`, по умолчанию off) - один и тот же код, два транспорта вызова (прямой и сообщения через IPC-каналы с правами); busybox `wget` работает в обеих позициях
 - контейнеры: pid/uts/mount-namespace (clone с NEW*-флагами), chroot с симлинк-изоляцией, mount/umount2 tmpfs и procfs в namespace, RLIMIT_AS, убивающий нарушителя SIGKILL; busybox-контейнер в ktest изолирован по pid и по корню
 - procfs: `/proc` смонтирован в VFS, `ls /proc` читается, `/proc/self/cmdline` и `/proc/self/status` (Name/State/Pid/PPid) генерируются из реестра процессов
 - сигналы: доставка по default action - terminate-набор убивает процесс, `wait4` отдаёт номер сигнала; маска через `rt_sigprocmask` (SIGKILL/SIGSTOP неперехватываемы), SIGSEGV из page fault убивает процесс вместо паники ядра
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
-- ktest: 74 проверки в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
+- ktest: 77 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
 - UEFI и реальное железо: гибридный ISO грузится и через BIOS, и через UEFI (CI гоняет ktest через OVMF); `mkusb.sh` строит dd-able USB-образ для реальных машин - BIOS и UEFI, шелл по умолчанию, ktest в меню
 - Лицо системы: команда `fetch` (fastfetch-панель с пчелой-маскотом, uptime, памятью и живыми `storage:`-строками драйверов); баннера при загрузке нет
 
@@ -42,7 +43,7 @@ git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run           # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest         # 74 проверки, код выхода 33 или 35
+make ktest         # 77 проверок, код выхода 33 или 35
 make ktest NET=in  # то же со стеком сети в кадре
 make usb           # dd-able USB-образ: BIOS и UEFI, шелл по умолчанию
 ```
