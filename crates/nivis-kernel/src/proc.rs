@@ -38,6 +38,11 @@ pub enum Fd {
         writable: bool,
         append: bool,
     },
+    /// The read half of an anonymous pipe; EOF when every writer fell.
+    PipeReader(crate::pipes::PipeReader),
+    /// The write half of an anonymous pipe; the last drop is the EOF
+    /// event the readers wait for.
+    PipeWriter(crate::pipes::PipeWriter),
 }
 
 /// One process's kernel-visible state.

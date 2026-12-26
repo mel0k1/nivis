@@ -53,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 77] = [
+const CHECKS: [Check; 82] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -99,6 +99,10 @@ const CHECKS: [Check; 77] = [
     ("ext2-libc-symlink", check_ext2_libc_symlink),
     ("busybox-dyn-greeting", check_busybox_dyn_greeting),
     ("busybox-dyn-exit-code", check_busybox_dyn_exit_code),
+    ("busybox-pipe", check_busybox_pipe),
+    ("busybox-head-epipe", check_busybox_head_epipe),
+    ("readlink-ext2", check_readlink_ext2),
+    ("busybox-sleep", check_busybox_sleep),
     ("procfs-ls-root", check_procfs_ls_root),
     ("procfs-self-cmdline", check_procfs_cmdline),
     ("procfs-status-file", check_procfs_status),
@@ -122,6 +126,7 @@ const CHECKS: [Check; 77] = [
     ("busybox-container", check_busybox_container),
     ("mem-limit-kill", check_mem_limit),
     ("sysinfo-call", check_sysinfo),
+    ("user-pipe", check_user_pipe),
     ("procfs-bootinfo", check_procfs_bootinfo),
     ("nvme-identify", check_nvme_identify),
     ("nvme-read", check_nvme_read),
@@ -1033,6 +1038,73 @@ fn check_busybox_ext2(_info: &BootInfo) -> bool {
     cat && listing && exec && unmounted
 }
 
+// ---- phase 11, part 1: pipes, sleeps, symlink targets ----
+
+/// `pipe2` and the shell: the marker rides a real pipeline - echo
+/// writes one end, cat reads the other, both through descriptors the
+/// shell wired itself.
+fn check_busybox_pipe(_info: &BootInfo) -> bool {
+    matches!(run_busybox("echo nivis-pipe-marker | cat"), Ok(0))
+        && klog::console_contains("nivis-pipe-marker")
+}
+
+/// The broken-pipe edge through a real producer: `yes` floods the pipe
+/// until `head` leaves the pipeline, and the SIGPIPE default action
+/// must stop the flood - not an EPIPE retry storm, not a hang.
+fn check_busybox_head_epipe(_info: &BootInfo) -> bool {
+    matches!(run_busybox("yes nivis-epipe-marker | head -2"), Ok(0))
+        && klog::console_contains("nivis-epipe-marker")
+}
+
+/// `readlink` from ring 3 over the ext2 fixture's libc symlink: the
+/// target must come back byte-exact, a regular file must refuse with
+/// EINVAL. The busybox build carries no readlink applet, so the
+/// fixture is the raw-syscall user binary - the shape that proves the
+/// kernel, not a library.
+fn check_readlink_ext2(_info: &BootInfo) -> bool {
+    let Ok(fs) = ext2::Ext2Fs::mount() else {
+        klog!("[ktest] readlink ext2 mount refused");
+        return false;
+    };
+    if vfs::mount("/mnt-readlink", fs).is_err() {
+        return false;
+    }
+    let Ok(image) = user::load_elf_argv("nivis-user", USER_ELF, &["nivis-user", "readlink"]) else {
+        return false;
+    };
+    let id = sched::reserve_task_id();
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        vec!["nivis-user".into(), "readlink".into()],
+    );
+    let Ok(id) = sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "nivis-user",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    ) else {
+        return false;
+    };
+    let joined = matches!(sched::join(id), Ok(0)) && klog::console_contains("readlink-ok");
+    vfs::unmount("/mnt-readlink").is_ok() && joined
+}
+
+/// busybox `sleep` through `nanosleep`: the tick clock must agree a
+/// whole second passed - the delta wraps the entire run, so 95 ticks
+/// leaves the spawn itself slack.
+fn check_busybox_sleep(_info: &BootInfo) -> bool {
+    let before = sched::ticks();
+    let out = run_busybox("sleep 1");
+    let elapsed = sched::ticks() - before;
+    matches!(out, Ok(0)) && elapsed >= 95
+}
+
 // ---- phase 5, part 3: dynamic linking off the disk ----
 
 /// The disk's dynamic binary, staged by `mkext2.sh`: the Alpine PIE
@@ -1759,6 +1831,38 @@ fn check_sysinfo(_info: &BootInfo) -> bool {
     matches!(sched::join(id), Ok(0))
         && klog::console_contains("sysinfo-ok")
         && klog::console_contains("uptime=")
+}
+
+/// The ring-3 pipe fixture: `pipe2`, `dup3` with CLOEXEC, a fork both
+/// ways, `nanosleep` and an absolute `clock_nanosleep` measured against
+/// the tick clock - the applet prints its markers only when every gate
+/// passed inside.
+fn check_user_pipe(_info: &BootInfo) -> bool {
+    let Ok(image) = user::load_elf_argv("nivis-user", USER_ELF, &["nivis-user", "pipe"]) else {
+        return false;
+    };
+    let id = sched::reserve_task_id();
+    proc::create(
+        id,
+        image.brk,
+        image.mmap_top,
+        vec!["nivis-user".into(), "pipe".into()],
+    );
+    let Ok(id) = sched::spawn_user_reserved(
+        id,
+        sched::UserTask {
+            name: "nivis-user",
+            address_space: image.space,
+            saved_rsp: image.saved_rsp,
+            kernel_stack: image.kernel_stack,
+        },
+        0,
+    ) else {
+        return false;
+    };
+    matches!(sched::join(id), Ok(0))
+        && klog::console_contains("pipe-ok")
+        && klog::console_contains("pipe-child-ok")
 }
 
 /// `/proc/bootinfo` carries the boot facts: the firmware the boot

@@ -24,6 +24,12 @@ pub mod number {
     /// `readv`: the scatter read musl stdio and ld.so both send.
     pub const READV: u64 = 19;
     pub const WRITEV: u64 = 20;
+    /// `pipe`: the x86-64 table keeps the ancient one-argument shape.
+    /// musl sends `pipe2` with empty flags through 293; both ride.
+    pub const PIPE: u64 = 22;
+    /// `nanosleep`: busybox `sleep` parks with it, musl `sleep(3)`
+    /// underneath.
+    pub const NANOSLEEP: u64 = 35;
     pub const DUP2: u64 = 33;
     pub const FORK: u64 = 57;
     pub const UNAME: u64 = 63;
@@ -76,6 +82,16 @@ pub mod number {
     /// `clock_gettime`: musl's timeout math and busybox's progress
     /// both read the clock.
     pub const CLOCK_GETTIME: u64 = 228;
+    /// `clock_nanosleep`: the clock-picked park musl's `sleep(3)` and
+    /// timeout math send; CLOCK_REALTIME and CLOCK_MONOTONIC ride the
+    /// same tick clock here.
+    pub const CLOCK_NANOSLEEP: u64 = 230;
+    /// `readlink`: the target of a symlink, the shape `ls -l` and
+    /// ld.so's `/lib` walk both read.
+    pub const READLINK: u64 = 89;
+    /// `readlinkat`: the at-form; only `AT_FDCWD` is honored, the
+    /// same stance `openat` takes.
+    pub const READLINKAT: u64 = 267;
     /// `gettimeofday`: the older time call some applets still make.
     pub const GETTIMEOFDAY: u64 = 96;
     /// `setitimer`: busybox wget arms a request timeout with it; a
@@ -121,6 +137,11 @@ pub mod number {
     /// `prlimit64`: the call musl's `setrlimit` actually sends, with
     /// the pid argument - the same ceilings by another door.
     pub const PRLIMIT64: u64 = 302;
+    /// `dup3`: `dup2` with a flag word, the pipe-era shell's way to
+    /// move descriptors around.
+    pub const DUP3: u64 = 292;
+    /// `pipe2`: `pipe` with a flag word - what musl's `pipe()` sends.
+    pub const PIPE2: u64 = 293;
     /// The timestamps trio busybox `touch` walks when the first call
     /// refuses: `utimensat`, `futimesat`, `utimes`. The ramfs keeps no
     /// timestamps, so all three accept and drop their argument - the
@@ -211,6 +232,9 @@ pub mod sig_how {
 /// and the wait4 status encoding talk in.
 pub mod sig_number {
     pub const SIGKILL: u8 = 9;
+    /// SIGPIPE: the signal a write onto a readerless pipe sends its
+    /// own process before EPIPE comes back.
+    pub const SIGPIPE: u8 = 13;
     pub const SIGSEGV: u8 = 11;
     pub const SIGTERM: u8 = 15;
     /// Highest signal number the kernel delivers; above it, `kill` is
@@ -227,7 +251,23 @@ pub mod open_flags {
     pub const O_CREAT: u64 = 0o100;
     pub const O_TRUNC: u64 = 0o1000;
     pub const O_APPEND: u64 = 0o2000;
+    /// Non-blocking I/O; nivis has one blocking shape, so `pipe2`
+    /// accepts the bit and drops it - the stance `setsockopt` set.
+    pub const O_NONBLOCK: u64 = 0o4000;
     pub const O_DIRECTORY: u64 = 0o200000;
+    /// Close-on-exec; nivis tracks no exec, so it rides the same way
+    /// `F_DUPFD_CLOEXEC` does - accepted, nothing to fire it.
+    pub const O_CLOEXEC: u64 = 0o2000000;
+}
+
+/// `clock_nanosleep` flags and clock ids, Linux encoding.
+pub mod clock {
+    /// The wall clock nivis serves off the tick counter, no RTC.
+    pub const CLOCK_REALTIME: u64 = 0;
+    /// The monotonic tick clock, the same counter under another id.
+    pub const CLOCK_MONOTONIC: u64 = 1;
+    /// Absolute deadline instead of a relative span.
+    pub const TIMER_ABSTIME: u64 = 1;
 }
 
 /// Descriptor-control commands of `fcntl`, Linux encoding.
@@ -279,6 +319,13 @@ mod tests {
         assert_eq!(super::sig_number::SIGKILL, 9);
         assert_eq!(super::sig_number::SIGSEGV, 11);
         assert_eq!(super::sig_number::SIGTERM, 15);
+        assert_eq!(super::number::PIPE, 22);
+        assert_eq!(super::number::NANOSLEEP, 35);
+        assert_eq!(super::number::READLINK, 89);
+        assert_eq!(super::number::CLOCK_NANOSLEEP, 230);
+        assert_eq!(super::number::READLINKAT, 267);
+        assert_eq!(super::number::DUP3, 292);
+        assert_eq!(super::number::PIPE2, 293);
     }
 
     #[test]
@@ -289,5 +336,9 @@ mod tests {
         assert_eq!(super::open_flags::O_DIRECTORY, 65_536);
         assert_eq!(super::prot_flags::MAP_ANONYMOUS, 0x20);
         assert_eq!(super::prot_flags::MAP_FIXED, 0x10);
+        assert_eq!(super::open_flags::O_NONBLOCK, 2048);
+        assert_eq!(super::open_flags::O_CLOEXEC, 524_288);
+        assert_eq!(super::clock::CLOCK_MONOTONIC, 1);
+        assert_eq!(super::clock::TIMER_ABSTIME, 1);
     }
 }

@@ -34,6 +34,7 @@ mod ktest;
 mod net;
 mod ns;
 mod panic;
+mod pipes;
 mod pmem;
 mod proc;
 mod procfs;

@@ -32,6 +32,12 @@
 //! - `limit` - sets a tiny `RLIMIT_AS` and keeps growing the break:
 //!   the kernel must answer the violation with SIGKILL, the wait word
 //!   carrying signal 9.
+//! - `pipe` - the phase 11 fixture: `pipe2` opens a pair, `nanosleep`
+//!   and an absolute `clock_nanosleep` both take 200 ms by the tick
+//!   clock, then a fork: the parent `dup3`s the write half to fd 9,
+//!   writes the payload through it and collects the child, whose read
+//!   came back byte-exact. Every gate passed prints `pipe-ok` at the
+//!   end.
 //!
 //! Everything here is raw syscalls on purpose: no libc stands between
 //! the fixture and the ABI, so a check that passes proves the kernel,
@@ -46,6 +52,7 @@ use core::arch::global_asm;
 use core::panic::PanicInfo;
 
 // Linux x86-64 syscall numbers (nivis-abi::syscall::number, kernel side).
+const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
 const SYS_CLOSE: u64 = 3;
@@ -64,6 +71,17 @@ const SYS_SETHOSTNAME: u64 = 170;
 const SYS_SETRLIMIT: u64 = 160;
 const SYS_CHDIR: u64 = 80;
 const SYS_EXIT: u64 = 60;
+// The phase 11 set: pipes, dups and the sleep family.
+const SYS_PIPE2: u64 = 293;
+const SYS_DUP3: u64 = 292;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_CLOCK_NANOSLEEP: u64 = 230;
+const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_READLINK: u64 = 89;
+const CLOCK_MONOTONIC: u64 = 1;
+const TIMER_ABSTIME: u64 = 1;
+const O_CLOEXEC: u64 = 0o2000000;
+const EINVAL: i64 = -22;
 
 // clone flag word (nivis-abi::syscall::clone_flag).
 const CLONE_SIGCHLD: u64 = 17;
@@ -435,6 +453,144 @@ fn mode_container() -> ! {
     unreachable!("exit never returns");
 }
 
+/// The pipe fixture's failure exit: one diagnostic line, code 1.
+fn pipe_fail(line: &[u8]) -> ! {
+    say(line);
+    syscall3(SYS_EXIT, 1, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// The monotonic clock in milliseconds, the `clock_gettime` shape
+/// decoded by hand - the yardstick the sleep gates measure against.
+fn clock_now_ms() -> u64 {
+    let mut ts = [0u8; 16];
+    let ret = syscall3(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, ts.as_mut_ptr() as u64, 0);
+    if ret != 0 {
+        pipe_fail(b"pipe: clock_gettime refused\n");
+    }
+    let sec = u64::from_le_bytes(ts[0..8].try_into().unwrap());
+    let nsec = u64::from_le_bytes(ts[8..16].try_into().unwrap());
+    sec * 1000 + nsec / 1_000_000
+}
+
+/// `pipe`: the phase 11 fixture from ring 3. The sleep family first -
+/// `nanosleep` and an absolute `clock_nanosleep` each take 200 ms the
+/// tick clock confirms - then the pipe pair: a fork, the parent moving
+/// the write half to fd 9 with `dup3` and writing the payload through
+/// it, the child reading it byte-exact and saying so. Every gate green
+/// prints the marker the ktest greps.
+fn mode_pipe() -> ! {
+    let mut fds = [0i32; 2];
+    if syscall3(SYS_PIPE2, fds.as_mut_ptr() as u64, 0, 0) != 0 {
+        pipe_fail(b"pipe: pipe2 refused\n");
+    }
+
+    // The relative sleep: 200 ms, never early.
+    let before = clock_now_ms();
+    let req = [200i64, 0];
+    if syscall3(SYS_NANOSLEEP, req.as_ptr() as u64, 0, 0) != 0 {
+        pipe_fail(b"pipe: nanosleep refused\n");
+    }
+    if clock_now_ms().saturating_sub(before) < 200 {
+        pipe_fail(b"pipe: nanosleep woke early\n");
+    }
+
+    // The absolute sleep: the deadline is now plus 200 ms on the same
+    // clock, spelled as a timespec with the nanoseconds folded into
+    // the second field.
+    let before = clock_now_ms();
+    let target = before + 200;
+    let deadline = [(target / 1000) as i64, ((target % 1000) * 1_000_000) as i64];
+    if syscall3(
+        SYS_CLOCK_NANOSLEEP,
+        CLOCK_MONOTONIC,
+        TIMER_ABSTIME,
+        deadline.as_ptr() as u64,
+    ) != 0
+    {
+        pipe_fail(b"pipe: clock_nanosleep refused\n");
+    }
+    if clock_now_ms().saturating_sub(before) < 200 {
+        pipe_fail(b"pipe: clock_nanosleep woke early\n");
+    }
+
+    let payload = b"pipe-payload-nivis\n";
+    let child = syscall3(SYS_FORK, 0, 0, 0);
+    if child < 0 {
+        pipe_fail(b"pipe: fork refused\n");
+    }
+    if child == 0 {
+        // The child: read the payload through the read half, byte by
+        // partial read until the whole span lands, then say so.
+        let mut buf = [0u8; 64];
+        let mut got = 0;
+        while got < payload.len() {
+            let n = syscall3(SYS_READ, fds[0] as u64, buf.as_mut_ptr() as u64 + got as u64, (payload.len() - got) as u64);
+            if n <= 0 {
+                pipe_fail(b"pipe: child read refused\n");
+            }
+            got += n as usize;
+        }
+        if &buf[..got] != payload {
+            pipe_fail(b"pipe: payload read wrong\n");
+        }
+        say(b"pipe-child-ok\n");
+        syscall3(SYS_EXIT, 0, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The parent: the write half moves to fd 9 with CLOEXEC - the flag
+    // nivis accepts without tracking - the original closes, the payload
+    // rides the duplicate, and the duplicate closes so nothing keeps
+    // the write end alive.
+    if syscall3(SYS_DUP3, fds[1] as u64, 9, O_CLOEXEC) != 9 {
+        pipe_fail(b"pipe: dup3 refused\n");
+    }
+    syscall3(SYS_CLOSE, fds[1] as u64, 0, 0);
+    let moved = syscall3(SYS_WRITE, 9, payload.as_ptr() as u64, payload.len() as u64);
+    if moved != payload.len() as i64 {
+        pipe_fail(b"pipe: parent write short\n");
+    }
+    syscall3(SYS_CLOSE, 9, 0, 0);
+    let (code, sig) = wait_and_decode(child);
+    if code != 0 || sig != 0 {
+        pipe_fail(b"pipe: child failed\n");
+    }
+    say(b"pipe-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `readlink`: the target of the ext2 fixture's libc symlink must come
+/// back byte-exact and unterminated, and a regular file must refuse
+/// with EINVAL - both gates in one fixture run.
+fn mode_readlink() -> ! {
+    let link = b"/mnt-readlink/libc.musl-x86_64.so.1\0";
+    let mut buf = [0u8; 64];
+    let n = syscall3(SYS_READLINK, link.as_ptr() as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+    if n < 0 {
+        say(b"readlink: link refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let target = b"ld-musl-x86_64.so.1";
+    if &buf[..n as usize] != target {
+        say(b"readlink: target wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let regular = b"/etc/motd\0";
+    if syscall3(SYS_READLINK, regular.as_ptr() as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+        != EINVAL
+    {
+        say(b"readlink: regular file did not refuse\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    say(b"readlink-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
 /// `sysinfo`: the real ABI call, the struct shape decoded field by
 /// field - uptime, totalram/freeram, the process count, mem_unit.
 /// The sanity gates: nonzero memory, at least one process (this one),
@@ -536,6 +692,12 @@ extern "C" fn nivis_user_main(argc: u64, second: u64) -> ! {
         }
         if arg_is(second, b"limit\0") {
             mode_limit();
+        }
+        if arg_is(second, b"pipe\0") {
+            mode_pipe();
+        }
+        if arg_is(second, b"readlink\0") {
+            mode_readlink();
         }
     }
 

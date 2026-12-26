@@ -33,8 +33,9 @@ Framekernel внутри, гибрид снаружи - смесь зовётс�
 - контейнеры: pid/uts/mount-namespace (clone с NEW*-флагами), chroot с симлинк-изоляцией, mount/umount2 tmpfs и procfs в namespace, RLIMIT_AS, убивающий нарушителя SIGKILL; busybox-контейнер в ktest изолирован по pid и по корню
 - procfs: `/proc` смонтирован в VFS, `ls /proc` читается, `/proc/self/cmdline` и `/proc/self/status` (Name/State/Pid/PPid) генерируются из реестра процессов
 - сигналы: доставка по default action - terminate-набор убивает процесс, `wait4` отдаёт номер сигнала; маска через `rt_sigprocmask` (SIGKILL/SIGSTOP неперехватываемы), SIGSEGV из page fault убивает процесс вместо паники ядра
+- пайпы и сон (фаза 11): `pipe2`/`pipe`/`dup3` - настоящие пайпы шелла (`echo | cat`, `yes | head` с SIGPIPE по EPIPE), `nanosleep`/`clock_nanosleep` (включая TIMER_ABSTIME) по тик-часам, `readlink` по симлинку ext2; кольцо 64 КиБ, EOF по последнему писателю
 - в QEMU работает статический busybox: `sh`, `echo`, `ls`, `cat`, `mkdir`, `rm`, `kill` и прочие applets через символьные ссылки; динамический busybox проходит musl-стартап целиком: ld.so поднимает libc, applet печатает приветствие, `kill` из shell завершает процесс (wait отдаёт 128+сигнал)
-- ktest: 77 проверок в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
+- ktest: 82 проверки в QEMU, CI гоняет fmt/clippy/тесты/загрузку - и ktest в обеих позициях сетевого луча
 - UEFI и реальное железо: гибридный ISO грузится и через BIOS, и через UEFI (CI гоняет ktest через OVMF); `mkusb.sh` строит dd-able USB-образ для реальных машин - BIOS и UEFI, шелл по умолчанию, ktest в меню
 - Лицо системы: команда `fetch` (fastfetch-панель с пчелой-маскотом, uptime, памятью и живыми `storage:`-строками драйверов); баннера при загрузке нет
 
@@ -43,7 +44,7 @@ git clone https://github.com/mel0k1/nivis.git
 cd nivis
 cargo build && cargo test
 make run           # shell busybox в QEMU, выход: Ctrl-A, X
-make ktest         # 77 проверок, код выхода 33 или 35
+make ktest         # 82 проверки, код выхода 33 или 35
 make ktest NET=in  # то же со стеком сети в кадре
 make usb           # dd-able USB-образ: BIOS и UEFI, шелл по умолчанию
 ```

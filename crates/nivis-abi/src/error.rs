@@ -58,6 +58,9 @@ pub enum AbiError {
     /// Permission denied (EACCES): the IPC channel is not this
     /// task's to use.
     AccessDenied = 13,
+    /// Broken pipe (EPIPE): a write onto a pipe whose readers are all
+    /// gone; the writer eats a SIGPIPE on the way too.
+    BrokenPipe = 32,
 }
 
 impl AbiError {
@@ -84,5 +87,6 @@ mod tests {
         assert_eq!(AbiError::ReadOnly.errno(), 30);
         assert_eq!(AbiError::NotEmpty.errno(), 39);
         assert_eq!(AbiError::NotImplemented.errno(), 38);
+        assert_eq!(AbiError::BrokenPipe.errno(), 32);
     }
 }

@@ -41,8 +41,9 @@ use crate::ns;
 use crate::ramfs;
 use nivis_abi::error::AbiError;
 use nivis_abi::syscall::sig_number::SIGKILL;
+use nivis_abi::syscall::sig_number::SIGPIPE;
 use nivis_abi::syscall::{
-    arch, clone_flag, fcntl_cmd, number, open_flags, poll_, prot_flags, rlimit_resource,
+    arch, clock, clone_flag, fcntl_cmd, number, open_flags, poll_, prot_flags, rlimit_resource,
     sockaddr_in, socket_, sockopt,
 };
 use nivis_core::frame::Serial;
@@ -54,6 +55,7 @@ use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
 use crate::ipc;
 use crate::klog;
+use crate::pipes::{self, PipeError, PipeFlow};
 use crate::pmem;
 use crate::proc::{self, Fd};
 use crate::sched;
@@ -136,6 +138,13 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::WRITEV => sys_writev(frame),
         number::GETUID | number::GETEUID | number::GETGID | number::GETEGID => 0,
         number::DUP2 => sys_dup2(frame),
+        number::DUP3 => sys_dup3(frame),
+        number::PIPE => sys_pipe(frame),
+        number::PIPE2 => sys_pipe2(frame),
+        number::NANOSLEEP => sys_nanosleep(frame),
+        number::CLOCK_NANOSLEEP => sys_clock_nanosleep(frame),
+        number::READLINK => sys_readlink(frame),
+        number::READLINKAT => sys_readlinkat(frame),
         number::STAT | number::LSTAT => sys_stat(frame),
         number::FSTAT => sys_fstat(frame),
         number::EXECVE => sys_execve(frame),
@@ -372,6 +381,21 @@ fn sys_read(frame: &TrapFrame) -> i64 {
             }
             got as i64
         }
+        Some(Fd::PipeReader(reader)) => {
+            // The pipe's blocking shape: a tick of sleep between empty
+            // polls, bytes as they land, the zero at the true end.
+            let mut stage = vec![0u8; len];
+            match reader.read(&mut stage) {
+                PipeFlow::Bytes(got) => {
+                    let moved = user::copy_to_user(buf, &stage[..got]);
+                    if moved != got {
+                        return neg(AbiError::InvalidArgument);
+                    }
+                    got as i64
+                }
+                PipeFlow::Eof => 0,
+            }
+        }
         Some(Fd::File { node, offset, .. }) => {
             if node.kind() == FileType::Dir {
                 return neg(AbiError::IsADirectory);
@@ -440,11 +464,13 @@ fn sys_write(frame: &TrapFrame) -> i64 {
     if copied == 0 {
         return neg(AbiError::InvalidArgument);
     }
-    write_fd(fd, &stage[..copied])
+    write_fd(frame, fd, &stage[..copied])
 }
 
-/// Shared write tail of `write` and `writev`.
-fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
+/// Shared write tail of `write` and `writev`. The frame rides along
+/// because the pipe's broken-pipe edge ends the process here - SIGPIPE
+/// delivered by default action, never returning.
+fn write_fd(frame: &TrapFrame, fd: u64, bytes: &[u8]) -> i64 {
     match fd_of(fd) {
         Some(Fd::Console { writable: true, .. }) => {
             Serial::com1().write_bytes(bytes);
@@ -466,6 +492,18 @@ fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
                 Err(net::NetError::TimedOut) => neg(AbiError::TimedOut),
                 Err(net::NetError::NoLease) => neg(AbiError::NotConnected),
                 Err(_) => neg(AbiError::InvalidArgument),
+            }
+        }
+        Some(Fd::PipeWriter(writer)) => {
+            // The handle falls before any exit: a SIGPIPE death inside
+            // the write abandons this stack, and a stack-held clone
+            // never drops - the ring would live forever behind the
+            // no-leak check.
+            let outcome = writer.write(bytes);
+            drop(writer);
+            match outcome {
+                Ok(moved) => moved as i64,
+                Err(PipeError::NoReaders) => pipe_broken(frame),
             }
         }
         Some(Fd::File {
@@ -498,6 +536,18 @@ fn write_fd(fd: u64, bytes: &[u8]) -> i64 {
             moved as i64
         }
         _ => neg(AbiError::BadFileDescriptor),
+    }
+}
+
+/// The broken-pipe edge: SIGPIPE by default action first, EPIPE only
+/// where the signal chose not to kill - the same order Linux delivers.
+fn pipe_broken(frame: &TrapFrame) -> i64 {
+    let current = sched::current_id();
+    match sig::send(current, SIGPIPE, current) {
+        Ok(sig::Send::Die(_)) => {
+            sched::exit_from_signal(core::ptr::from_ref(frame) as usize, SIGPIPE)
+        }
+        _ => neg(AbiError::BrokenPipe),
     }
 }
 
@@ -603,7 +653,7 @@ fn sys_writev(frame: &TrapFrame) -> i64 {
         if got == 0 {
             return neg(AbiError::InvalidArgument);
         }
-        let moved = write_fd(fd, &stage[..got]);
+        let moved = write_fd(frame, fd, &stage[..got]);
         if moved < 0 {
             return if moved_total > 0 { moved_total } else { moved };
         }
@@ -774,6 +824,159 @@ fn sys_dup2(frame: &TrapFrame) -> i64 {
     };
     insert_fd(new, existing);
     new as i64
+}
+
+/// `dup3(old, new, flags)`: `dup2` with a flag word. The only flag
+/// nivis tracks is close-on-exec, which has nothing to fire - the
+/// same stance fcntl's `F_DUPFD_CLOEXEC` takes. `new == old` is an
+/// `EINVAL`, the Linux shape plain dup2 never had.
+fn sys_dup3(frame: &TrapFrame) -> i64 {
+    let (old, new, flags) = (frame.rdi as usize, frame.rsi as usize, frame.rdx);
+    if new >= proc::MAX_FDS || flags & !open_flags::O_CLOEXEC != 0 || old == new {
+        return neg(AbiError::InvalidArgument);
+    }
+    let Some(existing) = fd_of(old as u64) else {
+        return neg(AbiError::BadFileDescriptor);
+    };
+    insert_fd(new, existing);
+    new as i64
+}
+
+/// `pipe(fds)`: the one-argument x86-64 shape - no flags.
+fn sys_pipe(frame: &TrapFrame) -> i64 {
+    pipe_common(frame.rdi)
+}
+
+/// `pipe2(fds, flags)`: what musl's `pipe()` sends. `O_CLOEXEC` and
+/// `O_NONBLOCK` are accepted and dropped - no exec tracking, one
+/// blocking shape - any other bit is an `EINVAL`.
+fn sys_pipe2(frame: &TrapFrame) -> i64 {
+    let flags = frame.rsi;
+    if flags & !(open_flags::O_CLOEXEC | open_flags::O_NONBLOCK) != 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    pipe_common(frame.rdi)
+}
+
+/// The shared pipe body: one anonymous ring, the two halves into the
+/// lowest free descriptors, `[read, write]` copied out as an int pair.
+fn pipe_common(out: u64) -> i64 {
+    let (reader, writer) = pipes::make();
+    let Some(rfd) = alloc_fd_slot() else {
+        return neg(AbiError::OutOfMemory);
+    };
+    insert_fd(rfd, Fd::PipeReader(reader));
+    let Some(wfd) = alloc_fd_slot() else {
+        // The half-made pipe: the reader slot closes so the ring dies
+        // with the failing call instead of leaking an end.
+        proc::with(sched::current_id(), |p| p.fds[rfd] = None);
+        return neg(AbiError::OutOfMemory);
+    };
+    insert_fd(wfd, Fd::PipeWriter(writer));
+    let mut pair = [0u8; 8];
+    pair[0..4].copy_from_slice(&(rfd as i32).to_le_bytes());
+    pair[4..8].copy_from_slice(&(wfd as i32).to_le_bytes());
+    let moved = user::copy_to_user(out, &pair);
+    if moved != pair.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// The timespec shape `{ tv_sec: i64, tv_nsec: i64 }`, off user
+/// memory: negative seconds and nanoseconds outside `0..1e9` are the
+/// `EINVAL` Linux answers.
+fn parse_timespec(ptr: u64) -> Result<(u64, u64), AbiError> {
+    let mut raw = [0u8; 16];
+    if user::copy_from_user(ptr, &mut raw) != 16 {
+        return Err(AbiError::InvalidArgument);
+    }
+    let sec = i64::from_le_bytes(raw[0..8].try_into().expect("timespec shape"));
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().expect("timespec shape"));
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(AbiError::InvalidArgument);
+    }
+    Ok((sec as u64, nsec as u64))
+}
+
+/// Tick math of a timespec: seconds ride `TICK_HZ`, nanoseconds round
+/// up to the next tick boundary - a sleep never wakes early.
+fn timespec_to_ticks(sec: u64, nsec: u64) -> u64 {
+    let frac = ((nsec as u128 * sched::TICK_HZ as u128).div_ceil(1_000_000_000)) as u64;
+    sec.saturating_mul(sched::TICK_HZ).saturating_add(frac)
+}
+
+/// `nanosleep(req, rem)`: parks the caller for the span, rounded up
+/// to whole ticks. `rem` stays untouched - the span always completes;
+/// the only early exit is a delivered signal, which never returns.
+fn sys_nanosleep(frame: &TrapFrame) -> i64 {
+    let (sec, nsec) = match parse_timespec(frame.rdi) {
+        Ok(pair) => pair,
+        Err(err) => return neg(err),
+    };
+    sched::sleep_ticks(timespec_to_ticks(sec, nsec));
+    0
+}
+
+/// `clock_nanosleep(clock, flags, req, rem)`: the same tick park,
+/// spelled per clock. Both clocks nivis serves read the tick counter,
+/// so the ids differ only in what they reject; `TIMER_ABSTIME` sleeps
+/// out the delta from now instead of the span.
+fn sys_clock_nanosleep(frame: &TrapFrame) -> i64 {
+    let (which, flags) = (frame.rdi, frame.rsi);
+    if which != clock::CLOCK_REALTIME && which != clock::CLOCK_MONOTONIC {
+        return neg(AbiError::InvalidArgument);
+    }
+    if flags & !clock::TIMER_ABSTIME != 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let (sec, nsec) = match parse_timespec(frame.rdx) {
+        Ok(pair) => pair,
+        Err(err) => return neg(err),
+    };
+    let span = if flags & clock::TIMER_ABSTIME != 0 {
+        timespec_to_ticks(sec, nsec).saturating_sub(sched::ticks())
+    } else {
+        timespec_to_ticks(sec, nsec)
+    };
+    sched::sleep_ticks(span);
+    0
+}
+
+/// `readlink(path, buf, size)` / `readlinkat(dirfd, path, buf, size)`:
+/// the bytes a symlink points at, never NUL-terminated - the return
+/// carries the length, truncated silently past `size` like Linux. A
+/// non-link is an `EINVAL`. The at-form takes the same stance openat
+/// does: the dirfd rides along unread.
+fn sys_readlink(frame: &TrapFrame) -> i64 {
+    readlink_common(frame.rdi, frame.rsi, frame.rdx)
+}
+
+fn sys_readlinkat(frame: &TrapFrame) -> i64 {
+    readlink_common(frame.rsi, frame.rdx, frame.rcx)
+}
+
+fn readlink_common(path_ptr: u64, buf: u64, size: u64) -> i64 {
+    let Ok(path) = user_path(path_ptr) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
+    // No follow: the link's own target is the payload.
+    let node = match vfs::resolve(&full) {
+        Ok(node) => node,
+        Err(err) => return neg_vfs(err),
+    };
+    let Some(target) = node.link_target() else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let take = (target.len() as u64).min(size) as usize;
+    let moved = user::copy_to_user(buf, &target.as_bytes()[..take]);
+    if moved != take {
+        return neg(AbiError::InvalidArgument);
+    }
+    take as i64
 }
 
 /// `fork()`: a private copy of everything - address space, descriptors,
@@ -1761,6 +1964,14 @@ fn sys_fstat(frame: &TrapFrame) -> i64 {
     let buf = frame.rsi;
     let st = match fd_of(frame.rdi) {
         Some(Fd::File { node, .. }) => fill_stat(node.as_ref()),
+        Some(Fd::PipeReader(_)) | Some(Fd::PipeWriter(_)) => {
+            // A pipe answers the FIFO shape: S_IFIFO with owner
+            // read/write, no size to report.
+            let mut st = [0u8; 144];
+            st[24..28].copy_from_slice(&0o010600u32.to_le_bytes()); // S_IFIFO | rw-------
+            st[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
+            st
+        }
         Some(Fd::Console { .. }) | Some(Fd::Socket { .. }) => {
             let mut st = [0u8; 144];
             st[24..28].copy_from_slice(&0o020666u32.to_le_bytes()); // S_IFCHR | rw-rw-rw-
@@ -2137,6 +2348,16 @@ fn sys_poll(frame: &TrapFrame) -> i64 {
                 }
                 Some(Fd::File { .. }) => {
                     revents |= poll_::POLLIN;
+                }
+                Some(Fd::PipeReader(reader)) => {
+                    if reader.readable() {
+                        revents |= poll_::POLLIN;
+                    }
+                }
+                Some(Fd::PipeWriter(writer)) => {
+                    if writer.writable() {
+                        revents |= poll_::POLLOUT;
+                    }
                 }
                 None => revents = poll_::POLLNVAL,
             }
