@@ -44,7 +44,7 @@ use nivis_core::mm::{FaultCode, Flags, PagingError, PmmError, WalkStop, addr_of_
 
 use crate::banner::BootInfo;
 use crate::vfs::{self, FileType};
-use crate::{ext2, ipc, klog, net, ns, pmem, proc, ramfs, sched, user, vmem};
+use crate::{epoll, ext2, ipc, klog, net, ns, pmem, proc, ramfs, sched, user, vdso, vmem};
 
 /// The first user program, built by the kernel crate's build step and
 /// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
@@ -53,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 82] = [
+const CHECKS: [Check; 87] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -127,6 +127,11 @@ const CHECKS: [Check; 82] = [
     ("mem-limit-kill", check_mem_limit),
     ("sysinfo-call", check_sysinfo),
     ("user-pipe", check_user_pipe),
+    ("statx-call", check_statx),
+    ("epoll-instance", check_epoll_instance),
+    ("epoll-trio", check_epoll_trio),
+    ("vdso-image", check_vdso_image),
+    ("vdso-clock", check_vdso_clock),
     ("procfs-bootinfo", check_procfs_bootinfo),
     ("nvme-identify", check_nvme_identify),
     ("nvme-read", check_nvme_read),
@@ -1863,6 +1868,60 @@ fn check_user_pipe(_info: &BootInfo) -> bool {
     matches!(sched::join(id), Ok(0))
         && klog::console_contains("pipe-ok")
         && klog::console_contains("pipe-child-ok")
+}
+
+/// The ring-3 statx fixture: a file made, the BASIC_STATS report read
+/// field by field, the missing path and the bad flag word refused.
+/// The applet prints its marker only when every gate passed inside.
+fn check_statx(_info: &BootInfo) -> bool {
+    run_user_mode("statx") && klog::console_contains("statx-ok")
+}
+
+/// The epoll instance machine, straight against the kernel object: an
+/// add reports through the wait with its cookie, a duplicate is
+/// EEXIST, a remove empties the answer, a second remove is ENOENT -
+/// all with a stand-in readiness word, no descriptors in the way.
+fn check_epoll_instance(_info: &BootInfo) -> bool {
+    let instance = epoll::Instance::new();
+    let mut out = [0u8; 4 * nivis_abi::syscall::epoll_::EVENT_SIZE];
+    let added = instance
+        .add(3, nivis_abi::syscall::epoll_::EPOLLIN, 0x42)
+        .is_ok()
+        && instance
+            .add(3, nivis_abi::syscall::epoll_::EPOLLIN, 0)
+            .is_err();
+    let waited = instance.wait(&mut out, 4, |fd| {
+        if fd == 3 {
+            nivis_abi::syscall::epoll_::EPOLLIN
+        } else {
+            0
+        }
+    }) == 1
+        && u64::from_le_bytes(out[8..16].try_into().unwrap()) == 0x42;
+    let removed = instance.remove(3).is_ok() && instance.remove(3).is_err();
+    added && waited && removed
+}
+
+/// The ring-3 epoll fixture: the trio over the console stdin - add,
+/// wait with the cookie round-tripped through the 16-byte image, the
+/// malformed controls refused, the tear-down leaving an empty wait.
+fn check_epoll_trio(_info: &BootInfo) -> bool {
+    run_user_mode("epoll") && klog::console_contains("epoll-ok")
+}
+
+/// The vDSO image, straight against the kernel state: the pages
+/// mapped at a nonzero base, the tick pair already live - the timer
+/// has fired plenty of times by the time this check runs.
+fn check_vdso_image(_info: &BootInfo) -> bool {
+    let live = vdso::tick_pair().map(|(sec, nsec)| sec > 0 || nsec > 0);
+    vdso::base() != 0 && live.unwrap_or(false)
+}
+
+/// The ring-3 vDSO fixture: the vector parsed, the tiny ELF trusted
+/// by its own e_entry, the blob's answer inside a tick of the
+/// syscall's clock and never backwards.
+fn check_vdso_clock(_info: &BootInfo) -> bool {
+    run_user_mode("vdso") && klog::console_contains("vdso-ok")
 }
 
 /// `/proc/bootinfo` carries the boot facts: the firmware the boot

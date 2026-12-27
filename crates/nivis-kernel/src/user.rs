@@ -304,7 +304,9 @@ fn load_into(
     // vector above the synthetic frame. `initial_frame_words` wants the
     // address userspace starts at - which is where argc lives. AT_ENTRY
     // rides with the app's own entry; the first frame below resumes the
-    // interpreter's.
+    // interpreter's. The vDSO base goes with the vector: the pages were
+    // mapped into the root tables at boot, this task inherited them
+    // with its upper half.
     let (block_start, block) = build_stack_block(argv, name, app_entry, at_base, phdr_addr, phnum);
     write_user_bytes(&mut mapper, hhdm, block_start, &block)?;
 
@@ -400,7 +402,12 @@ fn build_stack_block(
 
     // Sizes first: the pointers depend on the base, the base on the
     // sizes. AT_PHDR, AT_PHENT and AT_PHNUM join only when the loader
-    // located the program header table in memory.
+    // located the program header table in memory. AT_SYSINFO_EHDR
+    // deliberately does not ride here yet: the vector pages exist, but
+    // the image carries no PT_DYNAMIC, and musl 1.2.5's ld.so registers
+    // a vector pair as a DSO and faults scanning its empty dynamic
+    // array. The base answers the private `nivis_vdso_base` call until
+    // the image grows a real dynamic section and the pair returns.
     let auxv_pairs = if phdr_addr != 0 { 3 } else { 0 } + 14;
     let fixed_len = 8 + (argv.len() + 1) * 8 + 8 + auxv_pairs * 2 * 8;
     let total = fixed_len + strings.len();

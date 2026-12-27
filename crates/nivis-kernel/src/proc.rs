@@ -43,6 +43,9 @@ pub enum Fd {
     /// The write half of an anonymous pipe; the last drop is the EOF
     /// event the readers wait for.
     PipeWriter(crate::pipes::PipeWriter),
+    /// An epoll instance: the shared handle behind `dup`, freed when
+    /// the last descriptor holding it closes.
+    Epoll(Arc<crate::epoll::Instance>),
 }
 
 /// One process's kernel-visible state.

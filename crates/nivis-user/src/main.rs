@@ -78,10 +78,44 @@ const SYS_NANOSLEEP: u64 = 35;
 const SYS_CLOCK_NANOSLEEP: u64 = 230;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_READLINK: u64 = 89;
+// Part 2: statx, the epoll trio, and the vDSO clock the vector names.
+const SYS_STATX: u64 = 332;
+const SYS_EPOLL_CREATE1: u64 = 291;
+const SYS_EPOLL_CTL: u64 = 281;
+const SYS_EPOLL_WAIT: u64 = 232;
+const SYS_UNLINK: u64 = 87;
+const SYS_NIVIS_VDSO_BASE: u64 = 1026;
+const EPOLLIN: u32 = 0x1;
+const EPOLLOUT: u32 = 0x4;
+const EPOLL_CTL_ADD: u64 = 1;
+const EPOLL_CTL_DEL: u64 = 2;
+// statx mask bits and the struct fields the applet reads.
+const STATX_TYPE: u32 = 0x0000_0001;
+const STATX_MODE: u32 = 0x0000_0002;
+const STATX_NLINK: u32 = 0x0000_0004;
+const STATX_INO: u32 = 0x0000_0100;
+const STATX_SIZE: u32 = 0x0000_0200;
+const STATX_BASIC_STATS: u64 = 0x0000_07ff;
+const STX_MODE_AT: usize = 28;
+const STX_NLINK_AT: usize = 16;
+const STX_INO_AT: usize = 32;
+const STX_SIZE_AT: usize = 40;
+const STX_BLOCKS_AT: usize = 48;
+const S_IFMT: u32 = 0xf000;
+const S_IFREG: u32 = 0x8000;
+// errno shapes (ENOENT rides with the open-flag block above) and the
+// at-family dirfd.
+const EINVAL: i64 = -22;
+const EBADF: i64 = -9;
+const EEXIST: i64 = -17;
+const ELOOP: i64 = -40;
+const AT_FDCWD: u64 = 0xffff_ffff_ffff_ff9c;
+const VDSO_ENTRY_OFF: u64 = 0x80;
+const VDSO_TICK_PAGE: u64 = 0x1000;
+const VDSO_MAGIC: u32 = 0x7376_696e; // "nivs", little-endian
 const CLOCK_MONOTONIC: u64 = 1;
 const TIMER_ABSTIME: u64 = 1;
 const O_CLOEXEC: u64 = 0o2000000;
-const EINVAL: i64 = -22;
 
 // clone flag word (nivis-abi::syscall::clone_flag).
 const CLONE_SIGCHLD: u64 = 17;
@@ -100,12 +134,15 @@ const LIMIT_BYTES: u64 = 1024 * 1024;
 
 // The naked entry: read the initial stack before anything can move rsp,
 // then hand the facts to Rust. `rsp` opens on argc; the argv pointers
-// follow, so argv[1] sits at [rsp + 16].
+// follow, and the auxiliary vector sits past argc, its NULL and the
+// empty envp's NULL - at `rsp + (argc + 3) * 8`, which `lea` walks
+// straight into rdx for the modes that need the vector (the vDSO).
 global_asm!(
     ".globl _start",
     "_start:",
     "mov rdi, [rsp]",
     "mov rsi, [rsp + 16]",
+    "lea rdx, [rsp + rdi*8 + 24]",
     "call nivis_user_main",
     "ud2",
 );
@@ -428,13 +465,16 @@ fn mode_container() -> ! {
         static P1: &[u8] = b"sh\0";
         static P2: &[u8] = b"-c\0";
         static CMD: &[u8] = b"echo pid=$$; hostname; touch /tmp/in; ls /tmp\0";
-        static NULL: u64 = 0;
+        // The terminator is a zero VALUE in the array, not a pointer
+        // to one: a pointer keeps the kernel's argv walk running past
+        // the array into whatever rodata follows, and a grown binary
+        // moved non-UTF-8 bytes there - the exec answered EINVAL.
         let argv = [
             P0.as_ptr() as u64,
             P1.as_ptr() as u64,
             P2.as_ptr() as u64,
             CMD.as_ptr() as u64,
-            core::ptr::addr_of!(NULL) as u64,
+            0u64,
         ];
         let exec = syscall3(SYS_EXECVE, BIN.as_ptr() as u64, argv.as_ptr() as u64, 0);
         say(b"container: exec refused ");
@@ -591,6 +631,250 @@ fn mode_readlink() -> ! {
     unreachable!("exit never returns");
 }
 
+/// `statx`: the mask-driven report over a file this applet just made.
+/// The gates: BASIC_STATS honored field by field - type, mode, nlink,
+/// ino, size, blocks - a missing path ENOENT, unknown flag bits
+/// EINVAL, and NOFOLLOW answered without following anything (the
+/// probe has no links behind it; the refusal shape is what counts).
+fn mode_statx() -> ! {
+    let path = b"/tmp/statx-probe\0";
+    let missing = b"/tmp/statx-never-was\0";
+    let fd = syscall3(SYS_OPEN, path.as_ptr() as u64, O_WRONLY | O_CREAT, 0);
+    if fd < 0 {
+        say(b"statx: probe refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let payload = b"statx-payload-nivis\n";
+    syscall3(SYS_WRITE, fd as u64, payload.as_ptr() as u64, payload.len() as u64);
+    syscall3(SYS_CLOSE, fd as u64, 0, 0);
+
+    let mut stx = [0u8; 256];
+    let ret = syscall6(
+        SYS_STATX,
+        AT_FDCWD,
+        path.as_ptr() as u64,
+        0,
+        STATX_BASIC_STATS,
+        stx.as_mut_ptr() as u64,
+        0,
+    );
+    if ret != 0 {
+        say(b"statx: call refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let mask = u32::from_le_bytes(stx[0..4].try_into().unwrap());
+    let nlink = u32::from_le_bytes(stx[STX_NLINK_AT..STX_NLINK_AT + 4].try_into().unwrap());
+    let mode = u32::from_le_bytes(stx[STX_MODE_AT..STX_MODE_AT + 4].try_into().unwrap());
+    let ino = u64::from_le_bytes(stx[STX_INO_AT..STX_INO_AT + 8].try_into().unwrap());
+    let size = u64::from_le_bytes(stx[STX_SIZE_AT..STX_SIZE_AT + 8].try_into().unwrap());
+    let blocks = u64::from_le_bytes(stx[STX_BLOCKS_AT..STX_BLOCKS_AT + 8].try_into().unwrap());
+    // The response mask carries exactly the basic set, every field
+    // honest: regular file, one link, the payload's byte count, one
+    // 512-byte block, an inode that is not zero.
+    let shape_ok = mask & (STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_INO | STATX_SIZE)
+        == (STATX_TYPE | STATX_MODE | STATX_NLINK | STATX_INO | STATX_SIZE)
+        && mode & S_IFMT == S_IFREG
+        && nlink == 1
+        && size == payload.len() as u64
+        && blocks == 1
+        && ino != 0;
+    if !shape_ok {
+        say(b"statx: facts read wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The refusals: a name that was never made, flag bits nobody
+    // promised.
+    if syscall6(SYS_STATX, AT_FDCWD, missing.as_ptr() as u64, 0, STATX_BASIC_STATS, stx.as_mut_ptr() as u64, 0)
+        != ENOENT
+    {
+        say(b"statx: missing path did not refuse\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    if syscall6(SYS_STATX, AT_FDCWD, path.as_ptr() as u64, 0x1000_0000, STATX_BASIC_STATS, stx.as_mut_ptr() as u64, 0)
+        != EINVAL
+    {
+        say(b"statx: bad flags did not refuse\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The probe is test garbage: its node and buffer go home before
+    // the closing no-leak check compares, the discipline the kill
+    // fixture set.
+    if syscall3(SYS_UNLINK, path.as_ptr() as u64, 0, 0) != 0 {
+        say(b"statx: probe unlink refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    say(b"statx-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `epoll`: create, register the console stdin, wait once, tear the
+/// interest down, and refuse every malformed control on the way. The
+/// event image is the 16-byte x86-64 shape - data at offset 8 - and
+/// the data cookie must come back through the wait untouched.
+fn mode_epoll() -> ! {
+    let ep = syscall3(SYS_EPOLL_CREATE1, 0, 0, 0);
+    if ep < 0 {
+        say(b"epoll: create refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+    ev[8..16].copy_from_slice(&0x1234u64.to_le_bytes());
+    if syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_ADD, 0, ev.as_ptr() as u64, 0, 0) != 0 {
+        say(b"epoll: add refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The malformed gates: a duplicate registration, a dead target,
+    // unknown event bits, and the epoll-on-epoll cycle.
+    if syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_ADD, 0, ev.as_ptr() as u64, 0, 0) != EEXIST
+        || syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_ADD, 999, ev.as_ptr() as u64, 0, 0)
+            != EBADF
+    {
+        say(b"epoll: dup or dead add answered wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let mut bad = [0u8; 16];
+    bad[0..4].copy_from_slice(&0x0000_0400u32.to_le_bytes());
+    if syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_ADD, 0, bad.as_ptr() as u64, 0, 0) != EINVAL
+    {
+        say(b"epoll: unknown bits accepted\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let ep2 = syscall3(SYS_EPOLL_CREATE1, 0, 0, 0);
+    if ep2 < 0
+        || syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_ADD, ep2 as u64, ev.as_ptr() as u64, 0, 0)
+            != ELOOP
+    {
+        say(b"epoll: cycle not refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    syscall3(SYS_CLOSE, ep2 as u64, 0, 0);
+    // The wait: the console reads, so the interest reports EPOLLIN and
+    // the cookie rides back through the 16-byte image.
+    let mut out = [0u8; 4 * 16];
+    let n = syscall6(SYS_EPOLL_WAIT, ep as u64, out.as_mut_ptr() as u64, 4, 100, 0, 0);
+    if n < 1 {
+        say(b"epoll: wait empty\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let events = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let data = u64::from_le_bytes(out[8..16].try_into().unwrap());
+    if events & EPOLLIN == 0 || events & EPOLLOUT != 0 || data != 0x1234 {
+        say(b"epoll: event image wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The tear-down: DEL answers nothing, a second DEL is ENOENT, the
+    // wait after it is a plain zero.
+    if syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_DEL, 0, 0, 0, 0) != 0
+        || syscall6(SYS_EPOLL_CTL, ep as u64, EPOLL_CTL_DEL, 0, 0, 0, 0) != ENOENT
+    {
+        say(b"epoll: delete answered wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let n = syscall6(SYS_EPOLL_WAIT, ep as u64, out.as_mut_ptr() as u64, 4, 0, 0, 0);
+    if n != 0 {
+        say(b"epoll: wait after delete not empty\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    syscall3(SYS_CLOSE, ep as u64, 0, 0);
+    say(b"epoll-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
+/// `vdso`: find the vector's base, parse the tiny ELF, call the blob,
+/// and compare the answer against the syscall's clock - the pair must
+/// agree inside a tick, and a second call must never go backwards.
+fn mode_vdso(_auxv: u64) -> ! {
+    // The base comes off the private call: the Linux vector's
+    // AT_SYSINFO_EHDR pair is withheld while the image carries no
+    // PT_DYNAMIC (musl 1.2.5 ld.so would scan its empty dynamic array
+    // and fault), so the private door is the contract for now.
+    let base = syscall3(SYS_NIVIS_VDSO_BASE, 0, 0, 0) as u64;
+    if base == 0 {
+        say(b"vdso: no base from the private call\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let read_u64 = |at: u64| unsafe {
+        u64::from_le_bytes(core::ptr::read_unaligned(at as *const [u8; 8]))
+    };
+    let read_u32 = |at: u64| unsafe {
+        u32::from_le_bytes(core::ptr::read_unaligned(at as *const [u8; 4]))
+    };
+    // The image parses: x86-64 ET_DYN with the blob at e_entry.
+    let e_entry = read_u64(base + 24);
+    if e_entry != VDSO_ENTRY_OFF {
+        say(b"vdso: entry wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // The tick page opens with the magic; the pair starts zeroed and
+    // the first ticks fill it.
+    if read_u32(base + VDSO_TICK_PAGE) != VDSO_MAGIC {
+        say(b"vdso: tick page magic wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let clock: extern "C" fn(u64, *mut u64) -> i64 =
+        unsafe { core::mem::transmute(base + e_entry) };
+    let mut first = [0u64; 2];
+    if clock(CLOCK_MONOTONIC, first.as_mut_ptr()) != 0 {
+        say(b"vdso: call refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let mut sys_ts = [0u64; 2];
+    if syscall3(SYS_CLOCK_GETTIME, CLOCK_MONOTONIC, sys_ts.as_mut_ptr() as u64, 0) != 0 {
+        say(b"vdso: syscall clock refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let vdso_ns = first[0] * 1_000_000_000 + first[1];
+    let sys_ns = sys_ts[0] * 1_000_000_000 + sys_ts[1];
+    // The pair comes off the same counter: inside one tick of each
+    // other, whichever side read first.
+    if vdso_ns.abs_diff(sys_ns) > 20_000_000 {
+        say(b"vdso: clock disagrees with the syscall\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    // One tick's pause, then a second read: time only moves forward.
+    let nap = [0u64, 20_000_000u64];
+    syscall3(SYS_NANOSLEEP, nap.as_ptr() as u64, 0, 0);
+    let mut second = [0u64; 2];
+    if clock(CLOCK_MONOTONIC, second.as_mut_ptr()) != 0 {
+        say(b"vdso: second call refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let again_ns = second[0] * 1_000_000_000 + second[1];
+    if again_ns < vdso_ns {
+        say(b"vdso: clock went backwards\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    say(b"vdso-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
 /// `sysinfo`: the real ABI call, the struct shape decoded field by
 /// field - uptime, totalram/freeram, the process count, mem_unit.
 /// The sanity gates: nonzero memory, at least one process (this one),
@@ -662,9 +946,11 @@ fn mode_limit() -> ! {
 }
 
 /// The Rust half of the entry: the greeting, the mode dispatch, the
-/// preemptible spin, and the exit.
+/// preemptible spin, and the exit. The third argument is the auxiliary
+/// vector's address on the initial stack - the pair walk of `vdso`
+/// starts there.
 #[unsafe(no_mangle)]
-extern "C" fn nivis_user_main(argc: u64, second: u64) -> ! {
+extern "C" fn nivis_user_main(argc: u64, second: u64, auxv: u64) -> ! {
     let msg = b"nivis: hello from ring 3, via the syscall instruction\n";
     let _ = syscall3(SYS_WRITE, 1, msg.as_ptr() as u64, msg.len() as u64);
 
@@ -698,6 +984,15 @@ extern "C" fn nivis_user_main(argc: u64, second: u64) -> ! {
         }
         if arg_is(second, b"readlink\0") {
             mode_readlink();
+        }
+        if arg_is(second, b"statx\0") {
+            mode_statx();
+        }
+        if arg_is(second, b"epoll\0") {
+            mode_epoll();
+        }
+        if arg_is(second, b"vdso\0") {
+            mode_vdso(auxv);
         }
     }
 

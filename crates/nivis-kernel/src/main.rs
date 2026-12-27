@@ -26,6 +26,7 @@ macro_rules! klog {
 }
 
 mod banner;
+mod epoll;
 mod ext2;
 mod fault;
 mod ipc;
@@ -43,6 +44,7 @@ mod sched;
 mod sig;
 mod syscalls;
 mod user;
+mod vdso;
 mod vfs;
 mod vmem;
 
@@ -193,6 +195,10 @@ extern "C" fn _start() -> ! {
     // once here, before any ktest heap baseline.
     ns::warm_up(|| ramfs::RamFs::new());
     user::warm_up();
+    // The vDSO pages: two frames the kernel owns for life, mapped
+    // user-readable into the root tables before the first address
+    // space exists - the inheritance is the whole design.
+    vdso::warm_up();
 
     // The block device: the ext2 backend (phase 5, part 2) reads the
     // primary IDE drive. Probed before any ktest baseline - the result

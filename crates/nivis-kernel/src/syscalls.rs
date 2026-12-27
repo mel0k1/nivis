@@ -42,9 +42,10 @@ use crate::ramfs;
 use nivis_abi::error::AbiError;
 use nivis_abi::syscall::sig_number::SIGKILL;
 use nivis_abi::syscall::sig_number::SIGPIPE;
+use nivis_abi::syscall::statx::StatxMask;
 use nivis_abi::syscall::{
-    arch, clock, clone_flag, fcntl_cmd, number, open_flags, poll_, prot_flags, rlimit_resource,
-    sockaddr_in, socket_, sockopt,
+    arch, clock, clone_flag, epoll_, fcntl_cmd, number, open_flags, poll_, prot_flags,
+    rlimit_resource, sockaddr_in, socket_, sockopt, statx,
 };
 use nivis_core::frame::Serial;
 use nivis_core::frame::VirtAddr;
@@ -53,6 +54,7 @@ use nivis_core::frame::{disable_interrupts, enable_interrupts};
 use nivis_core::mm::paging::{Flags, Mapper};
 use nivis_core::mm::{FRAME_SIZE, addr_of_frame};
 
+use crate::epoll;
 use crate::ipc;
 use crate::klog;
 use crate::pipes::{self, PipeError, PipeFlow};
@@ -145,8 +147,10 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::CLOCK_NANOSLEEP => sys_clock_nanosleep(frame),
         number::READLINK => sys_readlink(frame),
         number::READLINKAT => sys_readlinkat(frame),
+        number::UNLINK => sys_unlink(frame),
         number::STAT | number::LSTAT => sys_stat(frame),
         number::FSTAT => sys_fstat(frame),
+        number::STATX => sys_statx(frame),
         number::EXECVE => sys_execve(frame),
         number::SETUID | number::SETGID => 0, // single-user: nobody to drop
         number::ARCH_PRCTL => sys_arch_prctl(frame),
@@ -169,6 +173,9 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::WAIT4 => sys_wait4(frame),
         number::SET_TID_ADDRESS => sched::current_id() as i64,
         number::POLL => sys_poll(frame),
+        number::EPOLL_CREATE1 => sys_epoll_create1(frame),
+        number::EPOLL_CTL => sys_epoll_ctl(frame),
+        number::EPOLL_WAIT => sys_epoll_wait(frame),
         number::SOCKET => sys_socket(frame),
         number::CONNECT => sys_connect(frame),
         number::SENDTO => sys_sendto(frame),
@@ -198,6 +205,7 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         // off-frame rays speak. No Linux binary sends these numbers.
         number::NIVIS_IPC_SEND => ipc::sys_ipc_send(frame),
         number::NIVIS_IPC_RECV => ipc::sys_ipc_recv(frame),
+        number::NIVIS_VDSO_BASE => crate::vdso::base() as i64,
         number::SENDFILE => sys_sendfile(frame),
         number::EXIT | number::EXIT_GROUP => {
             // Socket state outlives the fd table's drop: the registry
@@ -977,6 +985,29 @@ fn readlink_common(path_ptr: u64, buf: u64, size: u64) -> i64 {
         return neg(AbiError::InvalidArgument);
     }
     take as i64
+}
+
+/// `unlink(path)`: the delete the VFS ray already speaks, now by
+/// syscall. busybox `rm` spells it; a fixture that made a file owes
+/// the kernel a way to hand the node back. A directory is EISDIR -
+/// `rmdir` is the other door, and the ramfs's empty-dir delete does
+/// not ride this number.
+fn sys_unlink(frame: &TrapFrame) -> i64 {
+    let Ok(path) = user_path(frame.rdi) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
+    if let Ok(node) = vfs::resolve(&full)
+        && node.kind() == FileType::Dir
+    {
+        return neg(AbiError::IsADirectory);
+    }
+    match vfs::unlink(&full) {
+        Ok(()) => 0,
+        Err(err) => neg_vfs(err),
+    }
 }
 
 /// `fork()`: a private copy of everything - address space, descriptors,
@@ -1972,7 +2003,7 @@ fn sys_fstat(frame: &TrapFrame) -> i64 {
             st[56..64].copy_from_slice(&4096u64.to_le_bytes()); // st_blksize
             st
         }
-        Some(Fd::Console { .. }) | Some(Fd::Socket { .. }) => {
+        Some(Fd::Console { .. }) | Some(Fd::Socket { .. }) | Some(Fd::Epoll(_)) => {
             let mut st = [0u8; 144];
             st[24..28].copy_from_slice(&0o020666u32.to_le_bytes()); // S_IFCHR | rw-rw-rw-
             st
@@ -1984,6 +2015,78 @@ fn sys_fstat(frame: &TrapFrame) -> i64 {
         return neg(AbiError::InvalidArgument);
     }
     0
+}
+
+/// `statx(dirfd, path, flags, mask, buf)`: the mask-driven extended
+/// report newer coreutils and `stat(1)` spell against a modern libc.
+/// The dirfd rides unread - paths resolve off the caller's cwd, the
+/// stance `openat` took - and `AT_EMPTY_PATH` asks a descriptor to
+/// report itself, which nothing stands behind yet: the bit answers
+/// EBADF, the honest refusal until an fd-stat exists. Unknown flag
+/// bits are EINVAL; unsupported mask bits are not an error - Linux
+/// fills what it can, and the response mask names exactly what it
+/// filled.
+fn sys_statx(frame: &TrapFrame) -> i64 {
+    let (path_ptr, flags, mask, buf) = (frame.rsi, frame.rdx, frame.r10, frame.r8);
+    if flags & !statx::flags::VALID != 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let Ok(path) = user_path(path_ptr) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    if path.is_empty() {
+        return neg(if flags & statx::flags::AT_EMPTY_PATH != 0 {
+            AbiError::BadFileDescriptor
+        } else {
+            AbiError::NoSuchEntry
+        });
+    }
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let full = vfs::join_root(&root, &cwd, &path);
+    // NOFOLLOW reports the link node itself, the `lstat` shape.
+    let node = if flags & statx::flags::AT_SYMLINK_NOFOLLOW != 0 {
+        vfs::resolve(&full)
+    } else {
+        vfs::resolve_follow(&root, &full)
+    };
+    let node = match node {
+        Ok(node) => node,
+        Err(err) => return neg_vfs(err),
+    };
+    let want = StatxMask::from_bits_truncate(mask as u32) & StatxMask::SUPPORTED;
+    let image = fill_statx(node.as_ref(), want);
+    let moved = user::copy_to_user(buf, &image);
+    if moved != image.len() {
+        return neg(AbiError::InvalidArgument);
+    }
+    0
+}
+
+/// The 256-byte `statx` image off a VFS handle, fields at the Linux
+/// offsets. The response mask names the supported set the request
+/// asked for; the timestamps stay zeros - the ramfs keeps none, and
+/// honest zeros beat invented dates. `stx_blocks` rounds the size up
+/// in 512-byte units, the same account `st_blocks` makes.
+fn fill_statx(node: &dyn vfs::VfsNode, want: StatxMask) -> [u8; statx::SIZE] {
+    let mut st = [0u8; statx::SIZE];
+    st[statx::fields::MASK..statx::fields::MASK + 4].copy_from_slice(&want.bits().to_le_bytes());
+    st[statx::fields::BLKSIZE..statx::fields::BLKSIZE + 4].copy_from_slice(&4096u32.to_le_bytes());
+    // stx_attributes and its mask stay zero: none of the tracked bits
+    // exist on this filesystem, and the mask says so honestly.
+    st[statx::fields::NLINK..statx::fields::NLINK + 4].copy_from_slice(&1u32.to_le_bytes());
+    let mode = match node.kind() {
+        FileType::Dir => 0o040755u32,     // S_IFDIR | rwxr-xr-x
+        FileType::Symlink => 0o120777u32, // S_IFLNK | rwxrwxrwx
+        FileType::File => 0o100755u32,    // S_IFREG | rwxr-xr-x
+    };
+    st[statx::fields::MODE..statx::fields::MODE + 4].copy_from_slice(&mode.to_le_bytes());
+    st[statx::fields::INO..statx::fields::INO + 8].copy_from_slice(&node.ino().to_le_bytes());
+    let size = node.size();
+    st[statx::fields::SIZE..statx::fields::SIZE + 8].copy_from_slice(&size.to_le_bytes());
+    let blocks = size.div_ceil(512);
+    st[statx::fields::BLOCKS..statx::fields::BLOCKS + 8].copy_from_slice(&blocks.to_le_bytes());
+    st
 }
 
 /// `execve(path, argv, envp)`: replace the image, keep the process.
@@ -2320,6 +2423,46 @@ fn sys_getsockopt(frame: &TrapFrame) -> i64 {
 /// `poll(fds, nfds, timeout)`: every descriptor nivis knows answers
 /// ready - the console reads, files read, established sockets read
 /// and write. A real wait-on-many is not this phase's shape.
+/// The readiness word one descriptor reports - the same shape `poll`
+/// revents and `epoll` events ride, because on Linux x86-64 the POLLIN
+/// and EPOLLIN numbers are one and the same. Files read until they do
+/// not; sockets say both until the stack learns better; pipes ask
+/// their halves.
+fn readiness_bits(fd: u64) -> u16 {
+    match fd_of(fd) {
+        Some(Fd::Console { readable, writable }) => {
+            let mut bits = 0u16;
+            if readable {
+                bits |= poll_::POLLIN;
+            }
+            if writable {
+                bits |= poll_::POLLOUT;
+            }
+            bits
+        }
+        Some(Fd::Socket { .. }) => poll_::POLLIN | poll_::POLLOUT,
+        Some(Fd::File { .. }) => poll_::POLLIN,
+        // An epoll descriptor in a poll set: Linux answers readable -
+        // a wait on the instance always returns, and so does a scan.
+        Some(Fd::Epoll(_)) => poll_::POLLIN,
+        Some(Fd::PipeReader(reader)) => {
+            if reader.readable() {
+                poll_::POLLIN
+            } else {
+                0
+            }
+        }
+        Some(Fd::PipeWriter(writer)) => {
+            if writer.writable() {
+                poll_::POLLOUT
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
 fn sys_poll(frame: &TrapFrame) -> i64 {
     let (fds, nfds, _timeout) = (frame.rdi, frame.rsi as usize, frame.rdx);
     let count = nfds.min(64);
@@ -2332,36 +2475,11 @@ fn sys_poll(frame: &TrapFrame) -> i64 {
         }
         let fd = i32::from_le_bytes(raw[0..4].try_into().expect("pollfd shape"));
         let events = u16::from_le_bytes(raw[4..6].try_into().expect("pollfd shape"));
-        let mut revents = 0u16;
         if fd >= 0 {
-            match fd_of(fd as u64) {
-                Some(Fd::Console { readable, writable }) => {
-                    if readable {
-                        revents |= poll_::POLLIN;
-                    }
-                    if writable {
-                        revents |= poll_::POLLOUT;
-                    }
-                }
-                Some(Fd::Socket { .. }) => {
-                    revents |= poll_::POLLIN | poll_::POLLOUT;
-                }
-                Some(Fd::File { .. }) => {
-                    revents |= poll_::POLLIN;
-                }
-                Some(Fd::PipeReader(reader)) => {
-                    if reader.readable() {
-                        revents |= poll_::POLLIN;
-                    }
-                }
-                Some(Fd::PipeWriter(writer)) => {
-                    if writer.writable() {
-                        revents |= poll_::POLLOUT;
-                    }
-                }
-                None => revents = poll_::POLLNVAL,
-            }
-            revents &= events | poll_::POLLERR | poll_::POLLNVAL;
+            let revents = match fd_of(fd as u64) {
+                Some(_) => readiness_bits(fd as u64) & (events | poll_::POLLERR),
+                None => poll_::POLLNVAL,
+            };
             if revents != 0 {
                 ready += 1;
             }
@@ -2370,6 +2488,94 @@ fn sys_poll(frame: &TrapFrame) -> i64 {
         }
     }
     ready
+}
+
+/// `epoll_create1(flags)`: one instance object behind one descriptor,
+/// the interest list empty and the wait still to come. The CLOEXEC
+/// bit is accepted and dropped like every close-on-exec flag here;
+/// anything beyond it is EINVAL, Linux's own gate.
+fn sys_epoll_create1(frame: &TrapFrame) -> i64 {
+    if frame.rdi & !epoll_::create_flags::EPOLL_CLOEXEC != 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let Some(slot) = alloc_fd_slot() else {
+        return neg(AbiError::OutOfMemory);
+    };
+    insert_fd(slot, Fd::Epoll(Arc::new(epoll::Instance::new())));
+    slot as i64
+}
+
+/// `epoll_ctl(epfd, op, fd, event)`: the interest list's front door.
+/// The event pointer is the fourth argument, so it rides r10 - the
+/// lane-shift `rt_sigprocmask` paid for first. A dead epfd is EBADF,
+/// a live non-epoll one EINVAL; an epoll target is ELOOP, the cycle
+/// Linux refuses before it forms. DEL reads no event: Linux accepts
+/// a NULL pointer there, and so does this gate. MOD and DEL of a
+/// descriptor the list never held are ENOENT - the list is the only
+/// judge of membership.
+fn sys_epoll_ctl(frame: &TrapFrame) -> i64 {
+    let (epfd, op, fd, event_ptr) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
+    if op > epoll_::ctl::MOD {
+        return neg(AbiError::InvalidArgument);
+    }
+    let instance = match fd_of(epfd) {
+        Some(Fd::Epoll(instance)) => instance,
+        Some(_) => return neg(AbiError::InvalidArgument),
+        None => return neg(AbiError::BadFileDescriptor),
+    };
+    let (events, data) = if op == epoll_::ctl::DEL {
+        (0, 0)
+    } else {
+        let mut image = [0u8; epoll_::EVENT_SIZE];
+        if user::copy_from_user(event_ptr, &mut image) != epoll_::EVENT_SIZE {
+            return neg(AbiError::InvalidArgument);
+        }
+        (
+            u32::from_le_bytes(image[0..4].try_into().expect("epoll_event shape")),
+            u64::from_le_bytes(image[8..16].try_into().expect("epoll_event shape")),
+        )
+    };
+    let outcome = match op {
+        epoll_::ctl::ADD => match fd_of(fd) {
+            None => Err(AbiError::BadFileDescriptor),
+            Some(Fd::Epoll(_)) => Err(AbiError::TooManySymlinks),
+            Some(_) => instance.add(fd, events, data),
+        },
+        epoll_::ctl::MOD => instance.modify(fd, events, data),
+        _ => instance.remove(fd),
+    };
+    match outcome {
+        Ok(()) => 0,
+        Err(err) => neg(err),
+    }
+}
+
+/// `epoll_wait(epfd, events, maxevents, timeout)`: one level scan
+/// over the instance's interest list, through the same readiness
+/// machine `poll` reports with. The timeout rides along - the scan
+/// answers what it sees, zero among them; a parked wait is the next
+/// stage of this kernel's poll story, the shape `poll` kept.
+fn sys_epoll_wait(frame: &TrapFrame) -> i64 {
+    let (epfd, out, maxevents, _timeout) = (frame.rdi, frame.rsi, frame.rdx, frame.r10);
+    if maxevents == 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let instance = match fd_of(epfd) {
+        Some(Fd::Epoll(instance)) => instance,
+        Some(_) => return neg(AbiError::InvalidArgument),
+        None => return neg(AbiError::BadFileDescriptor),
+    };
+    let max = (maxevents as usize).min(64);
+    let mut stage = vec![0u8; max * epoll_::EVENT_SIZE];
+    let count = instance.wait(&mut stage, max, |fd| readiness_bits(fd) as u32);
+    if count > 0 {
+        let span = count * epoll_::EVENT_SIZE;
+        let moved = user::copy_to_user(out, &stage[..span]);
+        if moved != span {
+            return neg(AbiError::InvalidArgument);
+        }
+    }
+    count as i64
 }
 
 // ---- time: tick-derived clocks, the shape the ABI asks for ----

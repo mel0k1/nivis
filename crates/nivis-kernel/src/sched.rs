@@ -312,6 +312,9 @@ impl Scheduler {
     /// resume, if the running thread loses the CPU.
     fn tick(&mut self, frame: &TrapFrame) -> Option<usize> {
         self.ticks += 1;
+        // The vDSO clock pair rides the same counter: two stores
+        // through the HHDM window, before any task moves.
+        crate::vdso::publish(self.ticks);
         let now = self.ticks;
         for task in &mut self.tasks {
             if let State::Sleeping { wake_at } = task.state

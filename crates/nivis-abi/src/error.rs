@@ -29,6 +29,10 @@ pub enum AbiError {
     InvalidArgument = 22,
     /// Directory not empty (ENOTEMPTY).
     NotEmpty = 39,
+    /// Too many levels of symbolic links (ELOOP): the errno Linux
+    /// answers `epoll_ctl` with when the target file is itself an
+    /// epoll instance - a cycle in the waiting.
+    TooManySymlinks = 40,
     /// Input/output error (EIO).
     Io = 5,
     /// Read-only filesystem (EROFS).
@@ -86,6 +90,7 @@ mod tests {
         assert_eq!(AbiError::Io.errno(), 5);
         assert_eq!(AbiError::ReadOnly.errno(), 30);
         assert_eq!(AbiError::NotEmpty.errno(), 39);
+        assert_eq!(AbiError::TooManySymlinks.errno(), 40);
         assert_eq!(AbiError::NotImplemented.errno(), 38);
         assert_eq!(AbiError::BrokenPipe.errno(), 32);
     }

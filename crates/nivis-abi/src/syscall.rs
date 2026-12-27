@@ -92,6 +92,10 @@ pub mod number {
     /// `readlinkat`: the at-form; only `AT_FDCWD` is honored, the
     /// same stance `openat` takes.
     pub const READLINKAT: u64 = 267;
+    /// `unlink`: the delete the VFS speaks by path - busybox `rm`
+    /// spells it, and a fixture that makes a file owes the kernel a
+    /// way to hand its node back.
+    pub const UNLINK: u64 = 87;
     /// `gettimeofday`: the older time call some applets still make.
     pub const GETTIMEOFDAY: u64 = 96;
     /// `setitimer`: busybox wget arms a request timeout with it; a
@@ -120,6 +124,13 @@ pub mod number {
     pub const NIVIS_IPC_SEND: u64 = 1024;
     /// The owner's receive on a channel; blocks by yielding.
     pub const NIVIS_IPC_RECV: u64 = 1025;
+    /// `nivis_vdso_base`: where the clock pages live in this task's
+    /// address space, zero if none. The Linux vector's
+    /// `AT_SYSINFO_EHDR` is deliberately withheld for now - musl 1.2.5
+    /// ld.so registers a vector image without `PT_DYNAMIC` as a DSO and
+    /// faults scanning its empty dynamic array - so ring 3 finds the
+    /// pages through this door instead.
+    pub const NIVIS_VDSO_BASE: u64 = 1026;
     /// `clone`: the namespace-forming fork, a Linux number spoken
     /// with a Linux flag word - the container's front door.
     pub const CLONE: u64 = 56;
@@ -137,6 +148,13 @@ pub mod number {
     /// `prlimit64`: the call musl's `setrlimit` actually sends, with
     /// the pid argument - the same ceilings by another door.
     pub const PRLIMIT64: u64 = 302;
+    /// `statx`: the mask-driven extended stat newer coreutils and
+    /// `stat(1)` spell against a modern libc.
+    pub const STATX: u64 = 332;
+    /// The epoll trio: one instance object, an interest list, a wait.
+    pub const EPOLL_CREATE1: u64 = 291;
+    pub const EPOLL_CTL: u64 = 281;
+    pub const EPOLL_WAIT: u64 = 232;
     /// `dup3`: `dup2` with a flag word, the pipe-era shell's way to
     /// move descriptors around.
     pub const DUP3: u64 = 292;
@@ -270,6 +288,140 @@ pub mod clock {
     pub const TIMER_ABSTIME: u64 = 1;
 }
 
+/// `statx` request masks, attributes and the struct's byte layout.
+/// The masks are honest bitflag words, not bare integers: a caller
+/// that asks with `BASIC_STATS` means exactly the basic set.
+pub mod statx {
+    use bitflags::bitflags;
+
+    bitflags! {
+        /// The `stx_mask` request word; the response `stx_mask` names
+        /// the fields actually filled.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct StatxMask: u32 {
+            const TYPE = 0x0000_0001;
+            const MODE = 0x0000_0002;
+            const NLINK = 0x0000_0004;
+            const UID = 0x0000_0008;
+            const GID = 0x0000_0010;
+            const ATIME = 0x0000_0020;
+            const MTIME = 0x0000_0040;
+            const CTIME = 0x0000_0080;
+            const INO = 0x0000_0100;
+            const SIZE = 0x0000_0200;
+            const BLOCKS = 0x0000_0400;
+            const BTIME = 0x0000_0800;
+            /// `TYPE..BLOCKS`: the set every `stat(2)` conversion needs.
+            const BASIC_STATS = Self::TYPE.bits()
+                | Self::MODE.bits()
+                | Self::NLINK.bits()
+                | Self::UID.bits()
+                | Self::GID.bits()
+                | Self::ATIME.bits()
+                | Self::MTIME.bits()
+                | Self::CTIME.bits()
+                | Self::INO.bits()
+                | Self::SIZE.bits()
+                | Self::BLOCKS.bits();
+            /// Everything nivis can ever fill.
+            const SUPPORTED = Self::BASIC_STATS.bits() | Self::BTIME.bits();
+        }
+    }
+
+    bitflags! {
+        /// The `stx_attributes` word; nivis tracks none of these, so
+        /// the kernel reports the mask as empty.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        pub struct StatxAttr: u32 {
+            const COMPRESSED = 0x0000_0004;
+            const IMMUTABLE = 0x0000_0010;
+            const APPEND = 0x0000_0040;
+            const MOUNT_ROOT = 0x0000_0200;
+            const AUTOMOUNT = 0x0000_1000;
+        }
+    }
+
+    /// The flag word of the call itself (the at-family bits).
+    pub mod flags {
+        pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        pub const AT_NO_AUTOMOUNT: u64 = 0x800;
+        /// Stat the open descriptor itself; nivis has no directory
+        /// descriptors to aim at, so the bit answers EBADF.
+        pub const AT_EMPTY_PATH: u64 = 0x1000;
+        /// The bits the kernel accepts; anything else is EINVAL.
+        pub const VALID: u64 = AT_SYMLINK_NOFOLLOW | AT_NO_AUTOMOUNT | AT_EMPTY_PATH;
+    }
+
+    /// Total image size on x86-64: the named fields end at 132, the
+    /// trailing spare zero-fills to 256 like Linux's.
+    pub const SIZE: usize = 256;
+
+    /// Byte offsets of `struct statx`, the x86-64 layout.
+    pub mod fields {
+        pub const MASK: usize = 0;
+        pub const BLKSIZE: usize = 4;
+        pub const ATTRIBUTES: usize = 8;
+        pub const ATTRIBUTES_MASK: usize = 56;
+        pub const NLINK: usize = 16;
+        pub const UID: usize = 20;
+        pub const GID: usize = 24;
+        pub const MODE: usize = 28;
+        pub const INO: usize = 32;
+        pub const SIZE: usize = 40;
+        pub const BLOCKS: usize = 48;
+        /// Each timestamp is `{ sec i64, nsec u32, reserved i32 }`,
+        /// 12 bytes: atime, btime, ctime, mtime in this order.
+        pub const ATIME: usize = 64;
+        pub const BTIME: usize = 76;
+        pub const CTIME: usize = 88;
+        pub const MTIME: usize = 100;
+        pub const RDEV_MAJOR: usize = 112;
+        pub const RDEV_MINOR: usize = 116;
+        pub const DEV_MAJOR: usize = 120;
+        pub const DEV_MINOR: usize = 124;
+        pub const MNT_ID: usize = 128;
+    }
+}
+
+/// The epoll event bits and control operations, Linux encoding.
+pub mod epoll_ {
+    pub const EPOLLIN: u32 = 0x0000_0001;
+    pub const EPOLLPRI: u32 = 0x0000_0002;
+    pub const EPOLLOUT: u32 = 0x0000_0004;
+    pub const EPOLLERR: u32 = 0x0000_0008;
+    pub const EPOLLHUP: u32 = 0x0000_0010;
+    pub const EPOLLRDHUP: u32 = 0x0000_2000;
+    /// Edge-triggered: every wait is a level scan here, so the bit is
+    /// accepted and rides - the stance `O_NONBLOCK` set.
+    pub const EPOLLET: u32 = 1 << 31;
+    /// One-shot: accepted and dropped, no rearm state to keep.
+    pub const EPOLLONESHOT: u32 = 1 << 30;
+    /// Every bit `epoll_ctl` accepts; anything beyond answers EINVAL,
+    /// the same gate Linux applies before storing an interest.
+    pub const KNOWN: u32 =
+        EPOLLIN | EPOLLPRI | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP | EPOLLET | EPOLLONESHOT;
+    /// The `epoll_event` image, the x86-64 shape: `{ events u32,
+    /// pad u32, data u64 }` - `EPOLL_PACKED` is empty on this arch, so
+    /// the data word rides at 8 and the struct is 16 bytes. A 12-byte
+    /// packed guess would put every applet's data word in the pad.
+    pub const EVENT_SIZE: usize = 16;
+    /// Offset of the `data` word inside the image.
+    pub const EVENT_DATA_AT: usize = 8;
+
+    /// `epoll_ctl` operations.
+    pub mod ctl {
+        pub const ADD: u64 = 1;
+        pub const DEL: u64 = 2;
+        pub const MOD: u64 = 3;
+    }
+
+    /// `epoll_create1` flags: close-on-exec, accepted untracked like
+    /// every CLOEXEC bit here.
+    pub mod create_flags {
+        pub const EPOLL_CLOEXEC: u64 = 0o2000000;
+    }
+}
+
 /// Descriptor-control commands of `fcntl`, Linux encoding.
 pub mod fcntl_cmd {
     /// Duplicate, lowest free descriptor at or above the argument.
@@ -311,6 +463,7 @@ mod tests {
         assert_eq!(super::number::EXIT_GROUP, 231);
         assert_eq!(super::number::NIVIS_IPC_SEND, 1024);
         assert_eq!(super::number::NIVIS_IPC_RECV, 1025);
+        assert_eq!(super::number::NIVIS_VDSO_BASE, 1026);
         assert_eq!(super::number::KILL, 62);
         assert_eq!(super::number::TGKILL, 234);
         assert_eq!(super::sig_how::SIG_BLOCK, 0);
@@ -326,6 +479,11 @@ mod tests {
         assert_eq!(super::number::READLINKAT, 267);
         assert_eq!(super::number::DUP3, 292);
         assert_eq!(super::number::PIPE2, 293);
+        assert_eq!(super::number::STATX, 332);
+        assert_eq!(super::number::UNLINK, 87);
+        assert_eq!(super::number::EPOLL_CREATE1, 291);
+        assert_eq!(super::number::EPOLL_CTL, 281);
+        assert_eq!(super::number::EPOLL_WAIT, 232);
     }
 
     #[test]
@@ -340,5 +498,52 @@ mod tests {
         assert_eq!(super::open_flags::O_CLOEXEC, 524_288);
         assert_eq!(super::clock::CLOCK_MONOTONIC, 1);
         assert_eq!(super::clock::TIMER_ABSTIME, 1);
+    }
+
+    #[test]
+    fn statx_masks_match_linux() {
+        use super::statx::StatxMask;
+        // The exact values linux/statx.h pins down.
+        assert_eq!(StatxMask::TYPE.bits(), 0x0000_0001);
+        assert_eq!(StatxMask::MODE.bits(), 0x0000_0002);
+        assert_eq!(StatxMask::NLINK.bits(), 0x0000_0004);
+        assert_eq!(StatxMask::UID.bits(), 0x0000_0008);
+        assert_eq!(StatxMask::GID.bits(), 0x0000_0010);
+        assert_eq!(StatxMask::ATIME.bits(), 0x0000_0020);
+        assert_eq!(StatxMask::MTIME.bits(), 0x0000_0040);
+        assert_eq!(StatxMask::CTIME.bits(), 0x0000_0080);
+        assert_eq!(StatxMask::INO.bits(), 0x0000_0100);
+        assert_eq!(StatxMask::SIZE.bits(), 0x0000_0200);
+        assert_eq!(StatxMask::BLOCKS.bits(), 0x0000_0400);
+        assert_eq!(StatxMask::BTIME.bits(), 0x0000_0800);
+        // BASIC_STATS is exactly the eleven basic bits, nothing more.
+        assert_eq!(StatxMask::BASIC_STATS.bits(), 0x0000_07ff);
+        // Composing keeps bitflag semantics: a request of basic stats
+        // plus birth time covers every supported field.
+        let full = StatxMask::BASIC_STATS | StatxMask::BTIME;
+        assert_eq!(full, StatxMask::SUPPORTED);
+        assert_eq!(super::statx::flags::AT_SYMLINK_NOFOLLOW, 0x100);
+        assert_eq!(super::statx::flags::AT_EMPTY_PATH, 0x1000);
+        assert_eq!(super::statx::SIZE, 256);
+        assert_eq!(super::statx::fields::MTIME, 100);
+        assert_eq!(super::statx::fields::MNT_ID, 128);
+    }
+
+    #[test]
+    fn epoll_bits_match_linux() {
+        assert_eq!(super::epoll_::EPOLLIN, 0x1);
+        assert_eq!(super::epoll_::EPOLLOUT, 0x4);
+        assert_eq!(super::epoll_::EPOLLERR, 0x8);
+        assert_eq!(super::epoll_::EPOLLHUP, 0x10);
+        assert_eq!(super::epoll_::EPOLLRDHUP, 0x2000);
+        assert_eq!(super::epoll_::EPOLLET, 0x8000_0000);
+        assert_eq!(super::epoll_::EPOLLONESHOT, 0x4000_0000);
+        assert_eq!(super::epoll_::ctl::ADD, 1);
+        assert_eq!(super::epoll_::ctl::DEL, 2);
+        assert_eq!(super::epoll_::ctl::MOD, 3);
+        assert_eq!(super::epoll_::create_flags::EPOLL_CLOEXEC, 0o2000000);
+        assert_eq!(super::epoll_::EVENT_SIZE, 16);
+        assert_eq!(super::epoll_::EVENT_DATA_AT, 8);
+        assert_eq!(super::epoll_::KNOWN, 0xc000_201f);
     }
 }
