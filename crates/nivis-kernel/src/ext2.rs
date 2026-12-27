@@ -515,6 +515,10 @@ impl FileSystem for Ext2Fs {
     fn unlink(&self, _path: &str) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
+
+    fn rename(&self, _old: &str, _new: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
 }
 
 /// A `VfsNode` handle: the parsed core, the inode number and the inode

@@ -170,6 +170,10 @@ impl FileSystem for ProcFs {
     fn unlink(&self, _path: &str) -> Result<(), VfsError> {
         Err(VfsError::ReadOnly)
     }
+
+    fn rename(&self, _old: &str, _new: &str) -> Result<(), VfsError> {
+        Err(VfsError::ReadOnly)
+    }
 }
 
 /// The per-pid file node number: two files per pid, carved from the

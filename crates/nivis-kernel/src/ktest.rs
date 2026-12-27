@@ -53,7 +53,7 @@ static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.el
 /// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
-const CHECKS: [Check; 87] = [
+const CHECKS: [Check; 93] = [
     ("bootloader-info", check_bootloader),
     ("serial-loopback", check_serial_loopback),
     ("memory-map", check_memory_map),
@@ -132,6 +132,12 @@ const CHECKS: [Check; 87] = [
     ("epoll-trio", check_epoll_trio),
     ("vdso-image", check_vdso_image),
     ("vdso-clock", check_vdso_clock),
+    ("rename-fixture", check_rename_calls),
+    ("dash-script", check_dash_script),
+    ("coreutils-env", check_coreutils_env),
+    ("coreutils-cp", check_coreutils_cp),
+    ("coreutils-mv", check_coreutils_mv),
+    ("coreutils-ls", check_coreutils_ls),
     ("procfs-bootinfo", check_procfs_bootinfo),
     ("nvme-identify", check_nvme_identify),
     ("nvme-read", check_nvme_read),
@@ -1100,6 +1106,91 @@ fn check_readlink_ext2(_info: &BootInfo) -> bool {
     vfs::unmount("/mnt-readlink").is_ok() && joined
 }
 
+// ---- phase 11, part 3: dash, coreutils and rename ----
+
+/// `rename` from ring 3 with the ext2 fixture mounted: a created file
+/// moves within the root carrying its bytes, a missing source refuses
+/// ENOENT, a nonzero flag word refuses EINVAL, a move across the mount
+/// boundary refuses EXDEV, and the heap leaves the run clean.
+fn check_rename_calls(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        klog!("[ktest] rename ext2 mount refused");
+        return false;
+    }
+    let ok = run_user_mode("rename") && klog::console_contains("rename-ok");
+    unmount_ext2_dyn() && ok
+}
+
+/// dash, the real dynamic shell: variables, a redirect, `read` and the
+/// exit word - one script, every gate answered through the loader.
+fn check_dash_script(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let script = "v=hi; echo $v > /tmp/dash-out; read r < /tmp/dash-out; echo dash-got-$r-$?";
+    let run = run_elf(DYN_DASH_PATH, &["dash", "-c", script]);
+    let ok = matches!(run, Ok(0)) && klog::console_contains("dash-got-hi-0");
+    let _ = vfs::unlink("/tmp/dash-out");
+    unmount_ext2_dyn() && ok
+}
+
+/// GNU coreutils off the disk: `cp` carries the ext2 motd into the
+/// ramfs, `mv` moves it by rename within one filesystem, `ls` sees the
+/// new name, and the bytes arrive identical.
+/// The smallest GNU coreutils binary: `env` exits 0 through the same
+/// dynamic path the bigger applets ride - one NEEDED, GNU toolchain
+/// shape, musl loader.
+fn check_coreutils_env(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let run = run_elf("/mnt/bin/env", &["env"]);
+    unmount_ext2_dyn() && matches!(run, Ok(0))
+}
+
+/// GNU `cp` off the disk: the ext2 motd carries into the ramfs
+/// byte-exact - the crypto/attr/acl libraries cp's DT_NEEDED names
+/// load off the same disk.
+fn check_coreutils_cp(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let run = run_elf("/mnt/bin/cp", &["cp", "/mnt/etc/motd", "/tmp/mv-src"]);
+    let copied = matches!(run, Ok(0))
+        && vfs::read_file("/tmp/mv-src") == Some(EXT2_MOTD.as_bytes().to_vec());
+    let _ = vfs::unlink("/tmp/mv-src");
+    unmount_ext2_dyn() && copied
+}
+
+/// GNU `mv` off the disk: rename within one filesystem - the same
+/// renameat2 the ABI table names, exercised by the real binary.
+fn check_coreutils_mv(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let cp = run_elf("/mnt/bin/cp", &["cp", "/mnt/etc/motd", "/tmp/mv-src"]);
+    let mv = run_elf("/mnt/bin/mv", &["mv", "/tmp/mv-src", "/tmp/mv-dst"]);
+    let moved = matches!(cp, Ok(0))
+        && matches!(mv, Ok(0))
+        && vfs::read_file("/tmp/mv-dst") == Some(EXT2_MOTD.as_bytes().to_vec())
+        && vfs::resolve("/tmp/mv-src").is_err();
+    let _ = vfs::unlink("/tmp/mv-dst");
+    unmount_ext2_dyn() && moved
+}
+
+/// GNU `ls` off the disk: the ramfs /tmp listing names the file this
+/// check leaves behind.
+fn check_coreutils_ls(_info: &BootInfo) -> bool {
+    if !mount_ext2_dyn() {
+        return false;
+    }
+    let _ = vfs::resolve_or_create("/tmp/ls-sees");
+    let run = run_elf("/mnt/bin/ls", &["ls", "/tmp"]);
+    let seen = matches!(run, Ok(0)) && klog::console_contains("ls-sees");
+    let _ = vfs::unlink("/tmp/ls-sees");
+    unmount_ext2_dyn() && seen
+}
+
 /// busybox `sleep` through `nanosleep`: the tick clock must agree a
 /// whole second passed - the delta wraps the entire run, so 95 ticks
 /// leaves the spawn itself slack.
@@ -1115,6 +1206,7 @@ fn check_busybox_sleep(_info: &BootInfo) -> bool {
 /// The disk's dynamic binary, staged by `mkext2.sh`: the Alpine PIE
 /// busybox whose PT_INTERP names the musl loader under /lib.
 const DYN_BUSYBOX_PATH: &str = "/mnt/bin/busybox-dyn";
+const DYN_DASH_PATH: &str = "/mnt/bin/dash";
 /// The greeting the dynamic run must print for the transcript to prove.
 const DYN_GREETING: &str = "hi from dynamic nivis";
 

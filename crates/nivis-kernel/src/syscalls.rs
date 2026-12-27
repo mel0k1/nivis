@@ -96,6 +96,8 @@ fn neg_vfs(err: VfsError) -> i64 {
         VfsError::NotDirectory => AbiError::NotADirectory,
         VfsError::AlreadyExists => AbiError::FileExists,
         VfsError::NotEmpty => AbiError::NotEmpty,
+        VfsError::IsDirectory => AbiError::IsADirectory,
+        VfsError::CrossDevice => AbiError::CrossDevice,
         VfsError::BadPath => AbiError::InvalidArgument,
         VfsError::Io => AbiError::Io,
         VfsError::ReadOnly => AbiError::ReadOnly,
@@ -148,6 +150,9 @@ extern "C" fn nivis_syscall_dispatch(frame: *mut TrapFrame) {
         number::READLINK => sys_readlink(frame),
         number::READLINKAT => sys_readlinkat(frame),
         number::UNLINK => sys_unlink(frame),
+        number::RENAME => sys_rename(frame),
+        number::RENAMEAT => sys_renameat(frame),
+        number::RENAMEAT2 => sys_renameat2(frame),
         number::STAT | number::LSTAT => sys_stat(frame),
         number::FSTAT => sys_fstat(frame),
         number::STATX => sys_statx(frame),
@@ -961,7 +966,7 @@ fn sys_readlink(frame: &TrapFrame) -> i64 {
 }
 
 fn sys_readlinkat(frame: &TrapFrame) -> i64 {
-    readlink_common(frame.rsi, frame.rdx, frame.rcx)
+    readlink_common(frame.rsi, frame.rdx, frame.r10)
 }
 
 fn readlink_common(path_ptr: u64, buf: u64, size: u64) -> i64 {
@@ -1005,6 +1010,39 @@ fn sys_unlink(frame: &TrapFrame) -> i64 {
         return neg(AbiError::IsADirectory);
     }
     match vfs::unlink(&full) {
+        Ok(()) => 0,
+        Err(err) => neg_vfs(err),
+    }
+}
+
+/// `rename(old, new)`, `renameat` and `renameat2` land in one body:
+/// absolute paths only, the empty flag word is the only word accepted,
+/// and a move across two mounts refuses with EXDEV - the copy fallback
+/// belongs to the caller, not the kernel.
+fn sys_rename(frame: &TrapFrame) -> i64 {
+    rename_common(frame.rdi, frame.rsi, 0)
+}
+
+fn sys_renameat(frame: &TrapFrame) -> i64 {
+    rename_common(frame.rsi, frame.r10, 0)
+}
+
+fn sys_renameat2(frame: &TrapFrame) -> i64 {
+    rename_common(frame.rsi, frame.r10, frame.r8)
+}
+
+fn rename_common(old_ptr: u64, new_ptr: u64, flags: u64) -> i64 {
+    if flags != 0 {
+        return neg(AbiError::InvalidArgument);
+    }
+    let (Ok(old), Ok(new)) = (user_path(old_ptr), user_path(new_ptr)) else {
+        return neg(AbiError::InvalidArgument);
+    };
+    let (cwd, root) =
+        proc::with(sched::current_id(), |p| (p.cwd.clone(), p.root.clone())).unwrap_or_default();
+    let old_full = vfs::join_root(&root, &cwd, &old);
+    let new_full = vfs::join_root(&root, &cwd, &new);
+    match vfs::rename(&old_full, &new_full) {
         Ok(()) => 0,
         Err(err) => neg_vfs(err),
     }
@@ -1200,7 +1238,7 @@ fn sys_mmap(frame: &TrapFrame) -> i64 {
                     bytes.fill(0);
                     // This page's slice of the file, on top of the
                     // zeroed frame - the copy-at-map-time contract.
-                    let from = (page - start) as usize * FRAME_SIZE as usize;
+                    let from = (page - start) as usize;
                     if from < file_bytes.len() {
                         let to = (from + FRAME_SIZE as usize).min(file_bytes.len());
                         bytes[..to - from].copy_from_slice(&file_bytes[from..to]);

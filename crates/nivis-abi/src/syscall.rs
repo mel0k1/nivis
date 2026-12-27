@@ -96,6 +96,15 @@ pub mod number {
     /// spells it, and a fixture that makes a file owes the kernel a
     /// way to hand its node back.
     pub const UNLINK: u64 = 87;
+    /// `rename`: the move the VFS speaks by path - coreutils `mv`
+    /// spells it within one filesystem.
+    pub const RENAME: u64 = 82;
+    /// `renameat`: the at-form; only `AT_FDCWD` is honored, the same
+    /// stance `openat` takes.
+    pub const RENAMEAT: u64 = 264;
+    /// `renameat2`: the flagged form; any flag word beyond the empty
+    /// one is refused - no caller needs NOREPLACE yet.
+    pub const RENAMEAT2: u64 = 316;
     /// `gettimeofday`: the older time call some applets still make.
     pub const GETTIMEOFDAY: u64 = 96;
     /// `setitimer`: busybox wget arms a request timeout with it; a
@@ -481,6 +490,9 @@ mod tests {
         assert_eq!(super::number::PIPE2, 293);
         assert_eq!(super::number::STATX, 332);
         assert_eq!(super::number::UNLINK, 87);
+        assert_eq!(super::number::RENAME, 82);
+        assert_eq!(super::number::RENAMEAT, 264);
+        assert_eq!(super::number::RENAMEAT2, 316);
         assert_eq!(super::number::EPOLL_CREATE1, 291);
         assert_eq!(super::number::EPOLL_CTL, 281);
         assert_eq!(super::number::EPOLL_WAIT, 232);

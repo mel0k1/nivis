@@ -1,22 +1,16 @@
 //! The vDSO: one code page and one tick page, mapped once into the
-//! kernel's own upper half and inherited by every address space the
-//! loader builds - the upper-half entries ride along in the copy
-//! `new_address_space` makes, so `fork` and `execve` need no mapping
-//! work and the release walk, which frees the lower half only, cannot
-//! free the shared frames.
+//! kernel's upper half and inherited by every address space in its
+//! copy, so `fork` and `execve` map nothing and the release walk,
+//! which frees the lower half only, cannot free the shared frames.
 //!
-//! The code page is a small honest ELF: a real ehdr and two PT_LOAD
-//! phdrs, `ET_DYN`, the machine code at `e_entry`. A libc that parses
-//! the vector's image finds magic and shape; one that hunts
-//! `__vdso_clock_gettime` through a PT_DYNAMIC finds none and falls
-//! back to the syscall - the fallback is the compatibility contract.
-//! The blob answers any clock id from the same tick counter, exactly
-//! like the `clock_gettime` handler does.
-//!
-//! The tick page carries `{ magic, hz, sec, nsec }`; the scheduler's
-//! tick republishes the pair through the HHDM window - two aligned
-//! stores, atomic on x86-64. The worst tear is one stale tick, never
-//! a backwards clock: `sec` only grows between the two loads.
+//! The code page is a small honest ELF - ehdr, two PT_LOADs, `ET_DYN`,
+//! the blob at `e_entry`. A libc hunting `__vdso_clock_gettime`
+//! through PT_DYNAMIC finds none and falls back to the syscall. The
+//! blob answers any clock id from the same tick counter the handler
+//! reads. The tick page carries `{ magic, hz, sec, nsec }`; the
+//! scheduler's tick republishes the pair through the HHDM window -
+//! two aligned stores, atomic on x86-64, the worst tear one stale
+//! tick and never a backwards clock.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -36,12 +30,10 @@ static TICK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Where in the image the blob sits - also `e_entry` in the header.
 pub const ENTRY_OFF: u64 = 0x80;
-/// The tick page rides one page after the image, a fixed offset the
-/// blob's RIP-relative displacements are baked against.
+/// The tick page rides one page after the image, the offset the
+/// blob's displacements are baked against.
 const TICK_PAGE_OFF: u64 = 0x1000;
-/// Tick-page words: magic, hz, then the published pair - the u64
-/// indexes the frame's words live at, the byte offsets the blob reads
-/// derived from them.
+/// Tick-page words: magic, hz, then the published pair.
 const WORD_MAGIC: u64 = 0;
 const WORD_HZ: u64 = 1;
 const WORD_SEC: u64 = 2;
@@ -54,16 +46,12 @@ const MAGIC: u64 = u64::from_le_bytes(*b"nivs\0\0\0\0");
 /// The image size, one page: header, program headers, blob.
 const IMAGE_PAGES: usize = 4096;
 
-/// The RIP the first load's displacement measures from: the
-/// instruction is 7 bytes ending at `ENTRY_OFF + 7`.
+/// The load RIPs the displacements are measured from.
 const SEC_RIP: u64 = ENTRY_OFF + 7;
-/// The second load starts after the first's 3-byte store: 7 bytes
-/// more, ending at `SEC_RIP + 3 + 7`.
 const NSEC_RIP: u64 = SEC_RIP + 3 + 7;
-/// The two displacements, baked: the tick-page field's address in the
-/// image minus the RIP it is measured from. `SEC_AT` already carries
-/// the page offset - adding it twice aimed the load one page past the
-/// tick page, and the first applet run faulted exactly there.
+/// The two displacements, baked: tick-page field address minus RIP.
+/// `SEC_AT` already carries the page offset - adding it twice aimed
+/// the first run's load one page past the tick page.
 const SEC_DISP: u64 = SEC_AT - SEC_RIP;
 const NSEC_DISP: u64 = NSEC_AT - NSEC_RIP;
 
@@ -169,9 +157,8 @@ const fn build_image() -> [u8; IMAGE_PAGES] {
 }
 
 /// Chooses the upper-half PML4 slot, fills the two frames, maps them
-/// user-readable into the kernel's own tables. Runs once, before any
-/// address space exists - every later space inherits the mapping in
-/// its upper-half copy, which is the whole point.
+/// user-readable into the kernel's own tables, once - every later
+/// space inherits the mapping in its upper-half copy.
 pub fn warm_up() {
     if VDSO_BASE.load(Ordering::Relaxed) != 0 {
         return;
@@ -183,11 +170,9 @@ pub fn warm_up() {
     let Ok(root) = phys_slice::<u64>(addr_of_frame(kernel_pml4), 512, hhdm) else {
         return;
     };
-    // The highest free upper-half slot: the boot protocol's kernel and
-    // the heap's slot are present, so the scan lands below both - a
-    // fresh slot with no tenant but the vDSO itself. The slot right
-    // under the heap stays empty: the walk-diagnosis check reads the
-    // missing PDPT there, its own fixture, not the vDSO's to take.
+    // The highest free upper-half slot. The slot right under the
+    // heap's stays empty: the walk-diagnosis check reads the missing
+    // PDPT there, its own fixture.
     let heap_slot = vmem::heap_base().map(|base| (base.as_u64() >> 39) & 0x1ff);
     let under_heap: Option<usize> = heap_slot
         .filter(|slot| *slot > 256)
@@ -205,10 +190,8 @@ pub fn warm_up() {
     let Some(slot) = slot else {
         return;
     };
-    // Sign-extend into the canonical upper half: slots 256..511 map to
-    // bits 47:39, and a raw `slot << 39` leaves the top sixteen bits
-    // zero - a non-canonical address every user dereference answers
-    // with GPF, which is exactly what musl's vDSO parser did first.
+    // Sign-extend into the canonical upper half - a raw `slot << 39`
+    // leaves the top bits zero and dereferences GPF.
     let base = (slot as u64) << 39 | 0xffff_8000_0000_0000;
 
     let Some((code_frame, tick_frame)) = pmem::with_pmm(|bitmap, _, _| {
@@ -237,9 +220,8 @@ pub fn warm_up() {
     tick[WORD_HZ as usize] = TICK_HZ;
 
     let mapped = vmem::with_mapper(|mapper| {
-        // Both pages user-readable, neither writable: the blob must be
-        // executable, the clock pair readable - the kernel writes the
-        // pair through its own HHDM window, not this mapping.
+        // User-readable, not writable: the pair updates ride the
+        // kernel's HHDM window.
         mapper
             .map_frame(VirtAddr::new(base), code_frame, Flags::USER)
             .and_then(|_| {
@@ -264,9 +246,8 @@ pub fn base() -> u64 {
     VDSO_BASE.load(Ordering::Relaxed)
 }
 
-/// Republishes the tick counter as the `{ sec, nsec }` pair - the
-/// scheduler's tick is the only writer, the HHDM window the only road
-/// in. Before warm-up the frame is the sentinel: nothing to write.
+/// Republishes the tick as the `{ sec, nsec }` pair; the scheduler's
+/// tick is the only writer. Nothing to write before warm-up.
 pub fn publish(ticks: u64) {
     let frame = TICK_FRAME.load(Ordering::Relaxed);
     if frame == u64::MAX {
@@ -280,9 +261,8 @@ pub fn publish(ticks: u64) {
     page[WORD_NSEC as usize] = (ticks % TICK_HZ) * (1_000_000_000 / TICK_HZ);
 }
 
-/// The pair as user space sees it, for the ktest's image check: the
-/// page the blob reads, through the same HHDM window the publisher
-/// uses. `None` before warm-up.
+/// The pair as user space sees it, through the same HHDM window the
+/// publisher uses. `None` before warm-up.
 pub fn tick_pair() -> Option<(u64, u64)> {
     let frame = TICK_FRAME.load(Ordering::Relaxed);
     if frame == u64::MAX {

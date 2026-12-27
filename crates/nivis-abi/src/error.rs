@@ -21,6 +21,8 @@ pub enum AbiError {
     OutOfMemory = 12,
     /// File exists (EEXIST).
     FileExists = 17,
+    /// Invalid cross-device link (EXDEV).
+    CrossDevice = 18,
     /// Not a directory (ENOTDIR).
     NotADirectory = 20,
     /// Is a directory (EISDIR).

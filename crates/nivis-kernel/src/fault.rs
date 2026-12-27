@@ -89,8 +89,9 @@ fn on_page_fault(frame: &TrapFrame, cr2: u64) {
     // no detours through the blocked set.
     if frame.cs & 3 == 3 {
         klog!(
-            "  user-mode fault: SIGSEGV, pid {} dies",
-            sched::current_id()
+            "  user-mode fault: SIGSEGV, pid {} ({}) dies",
+            sched::current_id(),
+            sched::current_name()
         );
         sig::die_on_fault(frame);
     }

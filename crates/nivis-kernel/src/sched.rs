@@ -46,9 +46,10 @@ pub const TICK_HZ: u64 = 100;
 /// Quanta a thread keeps the CPU before the tick rotates it out.
 const QUANTUM_TICKS: u32 = 1;
 
-/// Upper bound on threads in the table; the table reserves this once at
-/// boot and never grows again. Plenty for the kernel's whole life so far.
-const MAX_TASKS: usize = 64;
+/// Upper bound on threads in the table; reserved once at boot. Must
+/// cover the ktest peak, lingering dead entries included, or the
+/// table reallocates and the no-leak baseline reads drift.
+const MAX_TASKS: usize = 128;
 
 /// Kernel stack per thread: 16 KiB covers every ktest depth with room.
 /// User tasks get the same budget - their syscall frames live here.

@@ -45,6 +45,8 @@ pub enum VfsError {
     AlreadyExists,
     /// A directory with children was asked to go away.
     NotEmpty,
+    /// The path named a directory where only a file qualifies.
+    IsDirectory,
     /// Path syntax no backend accepts (`..`, empty components).
     BadPath,
     /// The backend cannot serve the bytes: device trouble or an
@@ -52,6 +54,9 @@ pub enum VfsError {
     Io,
     /// The backend refuses changes - ext2 rides read-only for now.
     ReadOnly,
+    /// The two paths of a move live under different mounts - POSIX
+    /// spells it EXDEV.
+    CrossDevice,
 }
 
 /// What a resolved node is - the three shapes every backend can carry.
@@ -112,6 +117,10 @@ pub trait FileSystem: Send + Sync {
     fn mkdir(&self, path: &str) -> Result<(), VfsError>;
     /// Deletes a file or an empty directory.
     fn unlink(&self, path: &str) -> Result<(), VfsError>;
+    /// Moves `old` to `new` inside this backend, POSIX rename rules:
+    /// a file target is replaced, a directory target must be empty,
+    /// and nothing moves into its own subtree.
+    fn rename(&self, old: &str, new: &str) -> Result<(), VfsError>;
 }
 
 /// The mount table: backend by mount point, root included.
@@ -353,6 +362,20 @@ pub fn unlink(path: &str) -> Result<(), VfsError> {
     let full = join("", path);
     let (fs, rel) = dispatch(&full).ok_or(VfsError::NotFound)?;
     fs.unlink(&rel)
+}
+
+/// Moves `old` to `new` through the mount that owns both. Two
+/// different mounts refuse with EXDEV - there is no copy fallback
+/// behind the kernel's back.
+pub fn rename(old: &str, new: &str) -> Result<(), VfsError> {
+    let old_full = join("", old);
+    let new_full = join("", new);
+    let (old_fs, old_rel) = dispatch(&old_full).ok_or(VfsError::NotFound)?;
+    let (new_fs, new_rel) = dispatch(&new_full).ok_or(VfsError::NotFound)?;
+    if !Arc::ptr_eq(&old_fs, &new_fs) {
+        return Err(VfsError::CrossDevice);
+    }
+    old_fs.rename(&old_rel, &new_rel)
 }
 
 /// Creates a directory through the mount that owns its parent chain -

@@ -236,6 +236,92 @@ impl Tree {
         Ok(())
     }
 
+    /// Moves `old` to `new` inside this tree - the POSIX rename rules:
+    /// a file target is replaced, a directory target must be empty,
+    /// nothing moves into its own subtree, and renaming an entry onto
+    /// itself is a plain success.
+    fn rename(&mut self, old: &str, new: &str) -> Result<(), VfsError> {
+        let id = self.resolve(old)?;
+        if id == ROOT_ID {
+            return Err(VfsError::BadPath);
+        }
+        let target = self.resolve(new).ok();
+        if target == Some(id) {
+            return Ok(());
+        }
+        if let Some(target) = target {
+            if target == ROOT_ID {
+                return Err(VfsError::BadPath);
+            }
+            let (src_is_dir, dst_is_dir, dst_empty) = {
+                let src = self.node(id).ok_or(VfsError::NotFound)?;
+                let dst = self.node(target).ok_or(VfsError::NotFound)?;
+                let src_is_dir = matches!(src.kind, Kind::Dir(_));
+                let dst_is_dir = matches!(dst.kind, Kind::Dir(_));
+                let dst_empty = match &dst.kind {
+                    Kind::File(_) | Kind::Symlink(_) => true,
+                    Kind::Dir(children) => children.is_empty(),
+                };
+                (src_is_dir, dst_is_dir, dst_empty)
+            };
+            if src_is_dir != dst_is_dir {
+                return Err(if dst_is_dir {
+                    VfsError::IsDirectory
+                } else {
+                    VfsError::NotDirectory
+                });
+            }
+            if dst_is_dir && !dst_empty {
+                return Err(VfsError::NotEmpty);
+            }
+            let dst_parent = self.node(target).map(|n| n.parent).unwrap_or(ROOT_ID);
+            self.nodes.remove(&target);
+            if let Some(p) = self.nodes.get_mut(&dst_parent)
+                && let Kind::Dir(children) = &mut p.kind
+            {
+                children.retain(|&c| c != target);
+                children.shrink_to_fit();
+            }
+        }
+        let new_parent = match parent_of(new) {
+            Some(parent_path) if !parent_path.is_empty() => self.resolve(parent_path)?,
+            _ => ROOT_ID,
+        };
+        if !matches!(
+            self.node(new_parent).ok_or(VfsError::NotFound)?.kind,
+            Kind::Dir(_)
+        ) {
+            return Err(VfsError::NotDirectory);
+        }
+        if matches!(self.node(id).ok_or(VfsError::NotFound)?.kind, Kind::Dir(_)) {
+            let mut walker = new_parent;
+            while walker != ROOT_ID {
+                if walker == id {
+                    return Err(VfsError::BadPath);
+                }
+                walker = self.node(walker).map(|n| n.parent).unwrap_or(ROOT_ID);
+            }
+        }
+        let old_parent = self.node(id).map(|n| n.parent).unwrap_or(ROOT_ID);
+        {
+            let node = self.nodes.get_mut(&id).ok_or(VfsError::NotFound)?;
+            node.name = base_name(new).to_string();
+            node.parent = new_parent;
+        }
+        if let Some(p) = self.nodes.get_mut(&old_parent)
+            && let Kind::Dir(children) = &mut p.kind
+        {
+            children.retain(|&c| c != id);
+            children.shrink_to_fit();
+        }
+        if let Some(p) = self.nodes.get_mut(&new_parent)
+            && let Kind::Dir(children) = &mut p.kind
+        {
+            children.push(id);
+        }
+        Ok(())
+    }
+
     /// File byte count, 0 for a directory, symlink or dead node.
     fn size(&self, id: u64) -> u64 {
         match &self.node(id).map(|n| &n.kind) {
@@ -407,6 +493,11 @@ impl FileSystem for RamFs {
     fn unlink(&self, path: &str) -> Result<(), VfsError> {
         let mut tree = self.tree.lock();
         tree.remove(path)
+    }
+
+    fn rename(&self, old: &str, new: &str) -> Result<(), VfsError> {
+        let mut tree = self.tree.lock();
+        tree.rename(old, new)
     }
 }
 

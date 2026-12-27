@@ -1,10 +1,7 @@
-//! The epoll minimum: one instance object per `epoll_create1`, an
-//! interest list per instance, and a level scan per wait - the shape
-//! Linux spells `epoll_ctl`/`epoll_wait`, served by the same readiness
-//! machine the `poll` handler rides. The edge-triggered and one-shot
-//! bits are accepted and ride along: every wait here is a fresh level
-//! scan, so there is no edge state to keep and nothing to rearm - the
-//! stance `O_NONBLOCK` took across this table.
+//! The epoll minimum: one instance per `epoll_create1`, an interest
+//! list, and a fresh level scan per wait through the same readiness
+//! machine `poll` uses. ET and ONESHOT bits are accepted and ignored:
+//! a level scan has no edge state to rearm.
 
 use alloc::vec::Vec;
 
@@ -12,20 +9,16 @@ use nivis_abi::error::AbiError;
 use nivis_abi::syscall::epoll_;
 use nivis_core::frame::sync::SpinLock;
 
-/// One registered interest: the descriptor watched, the event bits it
-/// asked for, and the caller's `epoll_data` cookie handed back
-/// untouched on every wait that reports it.
+/// One registered interest: the watched descriptor, the requested
+/// bits, the `epoll_data` cookie returned untouched.
 struct Interest {
     fd: u64,
     events: u32,
     data: u64,
 }
 
-/// An epoll instance. The descriptor table holds one `Arc` per
-/// `epoll_create1`; `dup` shares the instance, the last close frees
-/// it - the same life a pipe half lives. No registry, no exit-path
-/// sweep: the instance is heap state behind the descriptor, gone when
-/// the descriptor is.
+/// An epoll instance, held as one `Arc` per descriptor: `dup` shares
+/// it, the last close frees it.
 pub struct Instance {
     interests: SpinLock<Vec<Interest>>,
 }
@@ -37,9 +30,8 @@ impl Instance {
         }
     }
 
-    /// `EPOLL_CTL_ADD`: one interest per descriptor - a second add
-    /// answers EEXIST, the way Linux refuses to silently merge two
-    /// registrations of the same file.
+    /// `EPOLL_CTL_ADD`: one interest per descriptor, a second add is
+    /// EEXIST.
     pub fn add(&self, fd: u64, events: u32, data: u64) -> Result<(), AbiError> {
         check_events(events)?;
         let mut interests = self.interests.lock();
@@ -50,8 +42,8 @@ impl Instance {
         Ok(())
     }
 
-    /// `EPOLL_CTL_MOD`: rewrite the event bits and the cookie; a
-    /// descriptor never added is ENOENT, not a fresh registration.
+    /// `EPOLL_CTL_MOD`: rewrite the bits and cookie, ENOENT when the
+    /// descriptor was never added.
     pub fn modify(&self, fd: u64, events: u32, data: u64) -> Result<(), AbiError> {
         check_events(events)?;
         let mut interests = self.interests.lock();
@@ -63,8 +55,8 @@ impl Instance {
         Ok(())
     }
 
-    /// `EPOLL_CTL_DEL`: the interest leaves the list; the descriptor
-    /// itself stays open, and a second delete is ENOENT.
+    /// `EPOLL_CTL_DEL`: drop the interest, keep the descriptor open,
+    /// a second delete is ENOENT.
     pub fn remove(&self, fd: u64) -> Result<(), AbiError> {
         let mut interests = self.interests.lock();
         let before = interests.len();
@@ -75,17 +67,11 @@ impl Instance {
         Ok(())
     }
 
-    /// One level scan across the interest list. The caller supplies
-    /// the readiness machine - the same word `poll` reports - and the
-    /// records land kernel-side as `epoll_event` images of
-    /// [`epoll_::EVENT_SIZE`] bytes. The return is the count written,
-    /// zero among them: nothing ready is a plain empty answer, not a
-    /// block - timeouts are another part of the ABI this kernel has
-    /// not grown yet, the same shape `poll` answers.
-    ///
-    /// The readiness lock stays held across the scan; the caller's
-    /// closure descends into the descriptor table, never back here,
-    /// so the chain has one direction and no cycle.
+    /// One level scan: records land as `epoll_event` images, the
+    /// return is the count. Nothing ready is a plain zero, not a
+    /// block - timeouts are not in this ABI yet, the shape `poll`
+    /// answers. The readiness closure descends into the descriptor
+    /// table, never back here.
     pub fn wait(&self, out: &mut [u8], max: usize, ready_of: impl Fn(u64) -> u32) -> usize {
         let mut written = 0usize;
         let interests = self.interests.lock();
@@ -93,8 +79,7 @@ impl Instance {
             if written == max {
                 break;
             }
-            // The caller's requested bits gate the report; ERR and HUP
-            // pierce the mask, exactly like `poll`'s revents.
+            // ERR and HUP pierce the mask, like `poll` revents.
             let ready = ready_of(watch.fd);
             let reported = (ready & watch.events) | (ready & (epoll_::EPOLLERR | epoll_::EPOLLHUP));
             if reported == 0 {
@@ -121,8 +106,7 @@ fn check_events(events: u32) -> Result<(), AbiError> {
 mod tests {
     use super::*;
 
-    /// The stand-in readiness machine: fd 3 reads, fd 5 reads and
-    /// writes, everything else says nothing.
+    /// Stand-in readiness: fd 3 reads, fd 5 reads and writes.
     fn ready(fd: u64) -> u32 {
         match fd {
             3 => epoll_::EPOLLIN,

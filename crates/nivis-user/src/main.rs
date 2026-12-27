@@ -125,8 +125,12 @@ const CLONE_NEWPID: u64 = 0x2000_0000;
 
 // open flags (nivis-abi::syscall::open_flags) and errno shapes.
 const O_WRONLY: u64 = 1;
+const O_RDONLY: u64 = 0;
 const O_CREAT: u64 = 0o100;
 const ENOENT: i64 = -2;
+const EXDEV: i64 = -18;
+const SYS_RENAME: u64 = 82;
+const SYS_RENAMEAT2: u64 = 316;
 
 // rlimit shape: RLIMIT_AS is resource 5, the struct is two u64.
 const RLIMIT_AS: u64 = 5;
@@ -631,6 +635,75 @@ fn mode_readlink() -> ! {
     unreachable!("exit never returns");
 }
 
+/// `rename`: the move family in one fixture run. A created file moves
+/// within the root and carries its bytes; a missing source refuses
+/// ENOENT, a nonzero flag word refuses EINVAL, and a move across the
+/// mounted ext2 boundary refuses EXDEV - the ktest holds that mount
+/// open for the run.
+fn mode_rename() -> ! {
+    let src = b"/tmp/rename-src\0";
+    let dst = b"/tmp/rename-dst\0";
+    let missing = b"/tmp/rename-never-was\0";
+    let payload = b"rename-payload\n";
+    let fd = syscall3(SYS_OPEN, src.as_ptr() as u64, O_WRONLY | O_CREAT, 0);
+    if fd < 0 {
+        say(b"rename: create refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    if syscall3(SYS_WRITE, fd as u64, payload.as_ptr() as u64, payload.len() as u64)
+        != payload.len() as i64
+    {
+        say(b"rename: write refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    syscall3(SYS_CLOSE, fd as u64, 0, 0);
+    if syscall3(SYS_RENAME, src.as_ptr() as u64, dst.as_ptr() as u64, 0) != 0 {
+        say(b"rename: move refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let mut buf = [0u8; 32];
+    let fd = syscall3(SYS_OPEN, dst.as_ptr() as u64, O_RDONLY, 0);
+    if fd < 0 {
+        say(b"rename: reopened target refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let got = syscall3(SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64);
+    syscall3(SYS_CLOSE, fd as u64, 0, 0);
+    if got != payload.len() as i64 || &buf[..payload.len()] != payload {
+        say(b"rename: payload wrong\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    if syscall3(SYS_RENAME, missing.as_ptr() as u64, dst.as_ptr() as u64, 0) != ENOENT {
+        say(b"rename: missing source did not refuse\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    if syscall3(SYS_RENAMEAT2, dst.as_ptr() as u64, dst.as_ptr() as u64, 1) != EINVAL {
+        say(b"rename: nonzero flags did not refuse\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    let across = b"/mnt/rename-across\0";
+    if syscall3(SYS_RENAME, dst.as_ptr() as u64, across.as_ptr() as u64, 0) != EXDEV {
+        say(b"rename: cross mount did not refuse\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    if syscall3(SYS_UNLINK, dst.as_ptr() as u64, 0, 0) != 0 {
+        say(b"rename: cleanup refused\n");
+        syscall3(SYS_EXIT, 1, 0, 0);
+        unreachable!("exit never returns");
+    }
+    say(b"rename-ok\n");
+    syscall3(SYS_EXIT, 0, 0, 0);
+    unreachable!("exit never returns");
+}
+
 /// `statx`: the mask-driven report over a file this applet just made.
 /// The gates: BASIC_STATS honored field by field - type, mode, nlink,
 /// ino, size, blocks - a missing path ENOENT, unknown flag bits
@@ -993,6 +1066,9 @@ extern "C" fn nivis_user_main(argc: u64, second: u64, auxv: u64) -> ! {
         }
         if arg_is(second, b"vdso\0") {
             mode_vdso(auxv);
+        }
+        if arg_is(second, b"rename\0") {
+            mode_rename();
         }
     }
 
