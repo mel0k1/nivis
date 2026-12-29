@@ -1,7 +1,4 @@
 #!/bin/sh
-# Downloads the pinned Limine binary release into third_party/limine and
-# builds the host utility that mkiso.sh needs (bios-install).
-# Skips work when the tree is already in place.
 set -eu
 
 LIMINE_VERSION=12.12.0

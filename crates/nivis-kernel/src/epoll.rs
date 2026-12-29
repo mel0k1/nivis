@@ -1,24 +1,15 @@
-//! The epoll minimum: one instance per `epoll_create1`, an interest
-//! list, and a fresh level scan per wait through the same readiness
-//! machine `poll` uses. ET and ONESHOT bits are accepted and ignored:
-//! a level scan has no edge state to rearm.
-
 use alloc::vec::Vec;
 
 use nivis_abi::error::AbiError;
 use nivis_abi::syscall::epoll_;
 use nivis_core::frame::sync::SpinLock;
 
-/// One registered interest: the watched descriptor, the requested
-/// bits, the `epoll_data` cookie returned untouched.
 struct Interest {
     fd: u64,
     events: u32,
     data: u64,
 }
 
-/// An epoll instance, held as one `Arc` per descriptor: `dup` shares
-/// it, the last close frees it.
 pub struct Instance {
     interests: SpinLock<Vec<Interest>>,
 }
@@ -30,8 +21,6 @@ impl Instance {
         }
     }
 
-    /// `EPOLL_CTL_ADD`: one interest per descriptor, a second add is
-    /// EEXIST.
     pub fn add(&self, fd: u64, events: u32, data: u64) -> Result<(), AbiError> {
         check_events(events)?;
         let mut interests = self.interests.lock();
@@ -42,8 +31,6 @@ impl Instance {
         Ok(())
     }
 
-    /// `EPOLL_CTL_MOD`: rewrite the bits and cookie, ENOENT when the
-    /// descriptor was never added.
     pub fn modify(&self, fd: u64, events: u32, data: u64) -> Result<(), AbiError> {
         check_events(events)?;
         let mut interests = self.interests.lock();
@@ -55,8 +42,6 @@ impl Instance {
         Ok(())
     }
 
-    /// `EPOLL_CTL_DEL`: drop the interest, keep the descriptor open,
-    /// a second delete is ENOENT.
     pub fn remove(&self, fd: u64) -> Result<(), AbiError> {
         let mut interests = self.interests.lock();
         let before = interests.len();
@@ -67,11 +52,6 @@ impl Instance {
         Ok(())
     }
 
-    /// One level scan: records land as `epoll_event` images, the
-    /// return is the count. Nothing ready is a plain zero, not a
-    /// block - timeouts are not in this ABI yet, the shape `poll`
-    /// answers. The readiness closure descends into the descriptor
-    /// table, never back here.
     pub fn wait(&self, out: &mut [u8], max: usize, ready_of: impl Fn(u64) -> u32) -> usize {
         let mut written = 0usize;
         let interests = self.interests.lock();
@@ -79,7 +59,6 @@ impl Instance {
             if written == max {
                 break;
             }
-            // ERR and HUP pierce the mask, like `poll` revents.
             let ready = ready_of(watch.fd);
             let reported = (ready & watch.events) | (ready & (epoll_::EPOLLERR | epoll_::EPOLLHUP));
             if reported == 0 {
@@ -106,7 +85,6 @@ fn check_events(events: u32) -> Result<(), AbiError> {
 mod tests {
     use super::*;
 
-    /// Stand-in readiness: fd 3 reads, fd 5 reads and writes.
     fn ready(fd: u64) -> u32 {
         match fd {
             3 => epoll_::EPOLLIN,
@@ -127,7 +105,6 @@ mod tests {
             epoll_::EPOLLIN
         );
         assert_eq!(u64::from_le_bytes(out[8..16].try_into().unwrap()), 0x1234);
-        // fd 4 asked for OUT against a read-only readiness: absent.
         assert_eq!(u32::from_le_bytes(out[16..20].try_into().unwrap()), 0);
         assert!(ep.remove(3).is_ok());
         let mut again = [0u8; epoll_::EVENT_SIZE];
@@ -137,18 +114,14 @@ mod tests {
     #[test]
     fn ctl_errors_match_linux() {
         let ep = Instance::new();
-        // Unknown event bits are EINVAL before anything is stored.
         assert_eq!(
             ep.add(3, epoll_::EPOLLIN | 0x40, 0),
             Err(AbiError::InvalidArgument)
         );
         assert!(ep.add(3, epoll_::EPOLLIN | epoll_::EPOLLET, 1).is_ok());
-        // A second add of the same descriptor is EEXIST.
         assert_eq!(ep.add(3, epoll_::EPOLLOUT, 2), Err(AbiError::FileExists));
-        // MOD and DEL of a descriptor never added are ENOENT.
         assert_eq!(ep.modify(9, epoll_::EPOLLIN, 0), Err(AbiError::NoSuchEntry));
         assert_eq!(ep.remove(9), Err(AbiError::NoSuchEntry));
-        // MOD rewrites both the bits and the cookie.
         assert!(ep.modify(3, epoll_::EPOLLOUT, 0xbeef).is_ok());
         let mut out = [0u8; epoll_::EVENT_SIZE];
         assert_eq!(ep.wait(&mut out, 1, ready), 1);

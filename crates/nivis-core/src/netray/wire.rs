@@ -1,32 +1,10 @@
-//! The wire codec: `NetCall` and `NetReply` as message bytes.
-//!
-//! The message transport carries the ray's calls across the frame
-//! boundary as byte strings. The encoding is nivis's own, compact and
-//! total: every value is length-checked on the way in, a truncated
-//! or malformed message decodes to `None` - a hostile peer cannot
-//! make the decoder read past the buffer, panic or hang. Layout:
-//!
-//! - unsigned integers, little-endian, fixed width (`u8`/`u16`/
-//!   `u32`/`u64`);
-//! - a byte string: u32 length, then the bytes;
-//! - `Option<T>`: a 0/1 flag, then the value when present;
-//! - an enum: a one-byte tag, then the payload's fields in
-//!   declaration order.
-//!
-//! The frame trusts nobody on the far side of a channel, so decode
-//! never allocates unbounded: byte strings longer than the message
-//! that carries them are refused before any `Vec` grows.
-
 use alloc::vec::Vec;
 
 use crate::netray::api::{NetCall, NetReply};
 use crate::netray::stack::{Ipv4, Lease, Mac, NetError};
 
-/// A byte string longer than this never decodes - the ceiling is the
-/// largest legal message: one full-size read (64 KiB) plus headers.
 const MAX_BLOB: usize = 64 * 1024 + 256;
 
-// ---- low-level cursor ----
 
 struct Reader<'a> {
     data: &'a [u8],
@@ -89,7 +67,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-// ---- writers ----
 
 fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
@@ -130,7 +107,6 @@ fn put_option_ip(out: &mut Vec<u8>, ip: Option<Ipv4>) {
     }
 }
 
-// ---- call tags ----
 
 mod call_tag {
     pub const DHCP: u8 = 1;
@@ -210,9 +186,6 @@ fn decode_error(r: &mut Reader<'_>) -> Option<NetError> {
     })
 }
 
-/// Encodes one call plus its correlation tag. The tag rides the same
-/// message so a transport can match replies to callers without
-/// understanding the payload.
 pub fn encode_call(call: &NetCall, tag: u32, out: &mut Vec<u8>) {
     put_u32(out, tag);
     match call {
@@ -307,8 +280,6 @@ pub fn encode_call(call: &NetCall, tag: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// Decodes one call with its tag. `None` on anything malformed - a
-/// truncated message, an unknown tag, a blob past its bounds.
 pub fn decode_call(bytes: &[u8]) -> Option<(u32, NetCall)> {
     let mut r = Reader::new(bytes);
     let tag = r.u32()?;
@@ -378,7 +349,6 @@ pub fn decode_call(bytes: &[u8]) -> Option<(u32, NetCall)> {
     Some((tag, call))
 }
 
-/// Encodes one reply plus the tag of the call it answers.
 pub fn encode_reply(reply: &NetReply, tag: u32, out: &mut Vec<u8>) {
     put_u32(out, tag);
     match reply {
@@ -416,7 +386,6 @@ pub fn encode_reply(reply: &NetReply, tag: u32, out: &mut Vec<u8>) {
     }
 }
 
-/// Decodes one reply with its tag. `None` on anything malformed.
 pub fn decode_reply(bytes: &[u8]) -> Option<(u32, NetReply)> {
     let mut r = Reader::new(bytes);
     let tag = r.u32()?;
@@ -440,7 +409,6 @@ pub fn decode_reply(bytes: &[u8]) -> Option<(u32, NetReply)> {
     Some((tag, reply))
 }
 
-// ---- host tests ----
 
 #[cfg(test)]
 mod tests {
@@ -448,9 +416,6 @@ mod tests {
     use crate::netray::api::NetCall;
     use crate::netray::stack::{Ipv4, Lease, Mac, NetError};
 
-    /// Every call round-trips through the codec unchanged: the
-    /// message transport carries the same values the direct
-    /// transport passes in Rust.
     #[test]
     fn calls_round_trip() {
         let calls = vec![
@@ -498,13 +463,10 @@ mod tests {
             encode_call(call, 0xA5A5_5A5A, &mut bytes);
             let (tag, decoded) = decode_call(&bytes).expect("decode");
             assert_eq!(tag, 0xA5A5_5A5A);
-            // Variant and fields: compare through the debug shape,
-            // the enum derives it.
             assert_eq!(format!("{:?}", decoded), format!("{:?}", call));
         }
     }
 
-    /// Every reply round-trips too, lease and error variants included.
     #[test]
     fn replies_round_trip() {
         let replies = vec![
@@ -539,9 +501,6 @@ mod tests {
         }
     }
 
-    /// Malformed input never panics, hangs or over-reads: truncation
-    /// at every cut point decodes to `None`, and an oversized blob
-    /// claim is refused before any allocation grows.
     #[test]
     fn malformed_decodes_to_none() {
         let mut bytes = Vec::new();
@@ -554,27 +513,22 @@ mod tests {
             1,
             &mut bytes,
         );
-        // Truncate at every length: none of the prefixes may decode.
         for end in 0..bytes.len() {
             assert!(
                 decode_call(&bytes[..end]).is_none(),
                 "prefix of len {end} decoded"
             );
         }
-        // A blob claiming more than the message carries is refused.
         let mut lying = Vec::new();
         put_u32(&mut lying, 1);
         put_u8(&mut lying, call_tag::TCP_SEND);
         put_u64(&mut lying, 1);
-        put_u32(&mut lying, u32::MAX); // impossible length
+        put_u32(&mut lying, u32::MAX);
         assert!(decode_call(&lying).is_none());
-        // Unknown tags are refused, not guessed.
         let mut unknown = Vec::new();
         put_u32(&mut unknown, 1);
         put_u8(&mut unknown, 0xEE);
         assert!(decode_call(&unknown).is_none());
-        // Trailing garbage after a complete call: the decoder reads
-        // only its fields; the transport is free to reject it.
         let mut padded = bytes.clone();
         padded.push(0);
         assert!(decode_call(&padded).is_some());

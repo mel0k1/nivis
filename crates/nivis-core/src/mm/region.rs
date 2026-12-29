@@ -1,20 +1,10 @@
-//! Physical memory regions as the memory map presents them.
-//!
-//! The boot protocol hands over raw (base, length) pairs of varying
-//! alignment. [`RegionList::sanitize`] turns them into a sorted, merged
-//! list of page-aligned regions, so every allocator downstream works with
-//! whole 4 KiB frames only.
-
 use core::fmt;
 
 use super::{PmmError, FRAME_SIZE};
 use crate::frame::PhysAddr;
 
-/// Capacity of the region list. The x86-64 PC firmware reports a handful
-/// of usable ranges; 16 covers every machine we boot on.
 pub const MAX_REGIONS: usize = 16;
 
-/// One page-aligned stretch of physical memory, end exclusive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Region {
     base: PhysAddr,
@@ -22,9 +12,6 @@ pub struct Region {
 }
 
 impl Region {
-    /// Wraps an already page-aligned range, end exclusive.
-    ///
-    /// Returns `None` when the range is empty, misaligned or inverted.
     pub const fn try_new(base: PhysAddr, end: PhysAddr) -> Option<Self> {
         if !base.is_aligned_to(FRAME_SIZE)
             || !end.is_aligned_to(FRAME_SIZE)
@@ -35,48 +22,38 @@ impl Region {
         Some(Self { base, end })
     }
 
-    /// First address of the region.
     pub const fn base(self) -> PhysAddr {
         self.base
     }
 
-    /// Address one past the last byte of the region.
     pub const fn end(self) -> PhysAddr {
         self.end
     }
 
-    /// Size in bytes.
     pub const fn len(self) -> u64 {
         self.end.as_u64() - self.base.as_u64()
     }
 
-    /// True when the region holds no bytes; sanitized lists never keep
-    /// such regions, the check exists for direct construction.
     pub const fn is_empty(self) -> bool {
         self.end.as_u64() == self.base.as_u64()
     }
 
-    /// Number of whole frames the region holds.
     pub const fn frame_count(self) -> u64 {
         self.len() / FRAME_SIZE
     }
 
-    /// Frame number of the first frame in the region.
     pub const fn first_frame(self) -> u64 {
         self.base.as_u64() / FRAME_SIZE
     }
 
-    /// Frame number of the last frame in the region, inclusive.
     pub const fn last_frame(self) -> u64 {
         (self.end.as_u64() - 1) / FRAME_SIZE
     }
 
-    /// True when the frame number falls inside this region.
     pub const fn contains_frame(self, frame: u64) -> bool {
         frame >= self.first_frame() && frame <= self.last_frame()
     }
 
-    /// True when the physical address falls inside this region.
     pub const fn contains_phys(self, addr: PhysAddr) -> bool {
         addr.as_u64() >= self.base.as_u64() && addr.as_u64() < self.end.as_u64()
     }
@@ -88,10 +65,6 @@ impl fmt::Display for Region {
     }
 }
 
-/// Fixed-capacity collection of usable regions, sorted by base.
-///
-/// The kernel runs without a heap while the allocator boots, so the list
-/// is a plain array; the firmware never reports anywhere near the cap.
 #[derive(Debug, Clone, Copy)]
 pub struct RegionList {
     regions: [Option<Region>; MAX_REGIONS],
@@ -106,19 +79,10 @@ impl RegionList {
         }
     }
 
-    /// Normalizes raw (base, length) pairs into a clean region list.
-    ///
-    /// Bases round up and ends round down to frame boundaries, empty
-    /// ranges drop out, and the rest is sorted by base with adjacent or
-    /// overlapping ranges merged. Fails when more raw or disjoint ranges
-    /// arrive than the fixed arrays hold.
     pub fn sanitize(input: &[(u64, u64)]) -> Result<Self, PmmError> {
-        // Normalized, still unsorted: (base, end) aligned to frames.
         let mut pairs: [(u64, u64); MAX_REGIONS * 2] = [(0, 0); MAX_REGIONS * 2];
         let mut count = 0;
         for &(base, length) in input {
-            // The end rounds down from the raw base: a range never grows
-            // past what the firmware declared, only shrinks.
             let aligned_base = base.div_ceil(FRAME_SIZE) * FRAME_SIZE;
             let end = base.saturating_add(length) / FRAME_SIZE * FRAME_SIZE;
             if end <= aligned_base {
@@ -132,7 +96,6 @@ impl RegionList {
         }
         pairs[..count].sort_unstable();
 
-        // Merge pass: absorb overlapping and adjacent neighbours.
         let mut merged: [(u64, u64); MAX_REGIONS] = [(0, 0); MAX_REGIONS];
         let mut merged_count = 0;
         for &(base, end) in &pairs[..count] {
@@ -160,42 +123,34 @@ impl RegionList {
         Ok(list)
     }
 
-    /// The regions, sorted by base.
     pub fn iter(&self) -> impl Iterator<Item = Region> + '_ {
         self.regions[..self.count].iter().map(|slot| slot.unwrap())
     }
 
-    /// How many regions are stored.
     pub const fn len(&self) -> usize {
         self.count
     }
 
-    /// True when no region is stored.
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
 
-    /// Total frames across all regions.
     pub fn frame_count(&self) -> u64 {
         self.iter().map(Region::frame_count).sum()
     }
 
-    /// Frame number of the first frame in the first region.
     pub fn first_frame(&self) -> Option<u64> {
         self.iter().next().map(Region::first_frame)
     }
 
-    /// Frame number one past the last frame of the last region.
     pub fn end_frame(&self) -> Option<u64> {
         self.iter().last().map(|r| r.last_frame() + 1)
     }
 
-    /// True when the frame number falls inside any region.
     pub fn contains_frame(&self, frame: u64) -> bool {
         self.iter().any(|r| r.contains_frame(frame))
     }
 
-    /// True when the physical address falls inside any region.
     pub fn contains_phys(&self, addr: PhysAddr) -> bool {
         self.iter().any(|r| r.contains_phys(addr))
     }
@@ -225,7 +180,6 @@ mod tests {
     #[test]
     fn sanitize_aligns_and_drops_tiny_ranges() {
         let list = RegionList::sanitize(&[(0x1007, 0x8ff8)]).unwrap();
-        // base rounds up to 0x2000, end rounds down from 0x9fff to 0x9000.
         assert_eq!(list.len(), 1);
         let region = list.iter().next().unwrap();
         assert_eq!(region.base(), PhysAddr::new(0x2000));
@@ -237,8 +191,8 @@ mod tests {
     fn sanitize_merges_adjacent_and_overlapping() {
         let list = RegionList::sanitize(&[
             (0x0000, 0x30_0000),
-            (0x10_0000, 0x20_0000), // overlapping
-            (0x30_0000, 0x10_0000), // adjacent
+            (0x10_0000, 0x20_0000),
+            (0x30_0000, 0x10_0000),
         ])
         .unwrap();
         assert_eq!(list.len(), 1);
@@ -254,7 +208,6 @@ mod tests {
 
     #[test]
     fn sanitize_reports_too_many_regions() {
-        // 17 disjoint, non-adjacent ranges cannot fit into the fixed list.
         let input: Vec<(u64, u64)> = (0..17).map(|i| (i * 0x20_0000, 0x10_0000)).collect();
         assert_eq!(
             RegionList::sanitize(&input).unwrap_err(),
@@ -287,7 +240,6 @@ mod tests {
         assert_eq!(list.end_frame(), Some((2 * GIB + GIB) / FRAME_SIZE));
         assert!(list.contains_frame(0x100));
         assert!(list.contains_frame((2 * GIB + 0x2000) / FRAME_SIZE));
-        // The hole between the regions is not managed.
         assert!(!list.contains_frame(GIB / FRAME_SIZE));
     }
 }

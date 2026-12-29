@@ -1,7 +1,4 @@
 #!/bin/sh
-# Downloads the pinned Alpine musl userland the ext2 image ships: a
-# dynamically linked PIE busybox and the musl loader/libc pair under
-# /lib. Skips work when the tree is already in place.
 set -eu
 
 ALPINE=https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64
@@ -80,10 +77,6 @@ if [ ! -f "$DEST/bin/busybox" ] || [ ! -f "$DEST/lib/ld-musl-x86_64.so.1" ] || [
         echo "skalibs apk checksum mismatch, refusing" >&2
         exit 1
     }
-    # Unpack the two binaries the image needs; the musl package carries
-    # the loader as a real file with libc a symlink onto it - the same
-    # shape a real Alpine root has, and the identity musl checks when
-    # its loader decides libc is already in.
     tmp="$DEST/apk"
     rm -rf "$tmp"
     mkdir -p "$tmp"

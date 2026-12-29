@@ -1,24 +1,3 @@
-//! The stack itself: Ethernet, ARP, IPv4, ICMP, UDP, DHCP and a
-//! minimal TCP client, over whatever [`NetHost`] runs it.
-//!
-//! Roadmap phase 6 grew this code in the kernel with statics for the
-//! lease, the ARP cache and the socket slabs, and direct calls into
-//! the scheduler and the virtio driver. Phase 7 lifts it into
-//! [`NetStack`]: every static became a field, every frame call goes
-//! through the host, and the journal goes through the host too. The
-//! protocol logic is byte-for-byte the phase 6 stack - the slirp wire
-//! did not move, only the walls around it did.
-//!
-//! Everything runs on poll: there are no net interrupts, sockets
-//! block in loops that call `poll` and yield through the host, so the
-//! tick keeps preempting everyone throughout in the in-frame position
-//! and the IPC waits park the process in the off-frame one. Buffers
-//! the sockets own are heap `Vec`s that close hands back - the
-//! closing no-leak checks in both positions compare baselines.
-//!
-//! Checksums are computed in software: the card comes up with no
-//! offload features negotiated, so every header carries real ones.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -28,15 +7,12 @@ use crate::mm::slab::SlabCache;
 use crate::netray::host::NetHost;
 use crate::netray::ticks_from_ms;
 
-/// An Ethernet address; the wire's unit of "who".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Mac(pub [u8; 6]);
 
-/// An IPv4 address in wire order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Ipv4(pub [u8; 4]);
 
-/// What the DHCP exchange settled: our address and the servers.
 #[derive(Debug, Clone, Copy)]
 pub struct Lease {
     pub ip: Ipv4,
@@ -46,7 +22,6 @@ pub struct Lease {
 }
 
 impl Lease {
-    /// The dotted form the journals and the ktest checks print.
     pub fn ip_str(&self) -> String {
         format!(
             "{}.{}.{}.{}",
@@ -55,24 +30,17 @@ impl Lease {
     }
 }
 
-/// Broadcast Ethernet address: DHCP and ARP requests go here.
 const BROADCAST: Mac = Mac([0xFF; 6]);
 
-/// Ethernet types this stack dispatches on.
 const ET_ARP: u16 = 0x0806;
 const ET_IPV4: u16 = 0x0800;
 
-/// IPv4 protocols.
 const PROTO_ICMP: u8 = 1;
 const PROTO_TCP: u8 = 6;
 const PROTO_UDP: u8 = 17;
 
-/// Longest payload one TCP segment carries; slirp's MTU is 1500 and
-/// the 40-byte ceiling of IP + TCP headers leaves this much.
 const TCP_MSS: usize = 1400;
 
-/// The ARP cache: a fixed table, no heap - lookups happen on the hot
-/// poll path.
 #[derive(Clone, Copy)]
 struct ArpTable {
     entries: [Option<(Ipv4, Mac)>; 8],
@@ -90,8 +58,6 @@ impl ArpTable {
     }
 
     fn learn(&mut self, ip: Ipv4, mac: Mac) {
-        // Refresh an existing slot in place; otherwise take the first
-        // free one, then the oldest by simple rotation.
         if let Some(slot) = self
             .entries
             .iter_mut()
@@ -109,7 +75,6 @@ impl ArpTable {
     }
 }
 
-/// The states of the one-connection TCP client.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TcpState {
     Closed,
@@ -136,51 +101,28 @@ struct UdpSock {
     rx: Vec<(Ipv4, Vec<u8>)>,
 }
 
-/// What went wrong at the ray's edge - the shapes the ABI layer maps
-/// onto errno and the ktest prints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NetError {
     NoCard,
     NoLease,
     OutOfSockets,
-    /// The peer never answered within the deadline.
     TimedOut,
-    /// The peer refused the connection or reset an established one.
     Refused,
     InvalidArgument,
 }
 
-/// The whole net ray's state: one value, whichever position runs it.
-///
-/// The socket slabs are the phase 6 slab caches - regions cut in
-/// `new`, so a position that wants a no-leak baseline claims the
-/// stack before the baseline, the way the kernel does at boot.
 pub struct NetStack {
-    /// The card's MAC, copied at probe; `None` until then.
     mac: Option<Mac>,
-    /// Our IPv4 address and the servers, set by the DHCP exchange.
     lease: Option<Lease>,
-    /// The ARP cache: the wire's answer to "who has this IP".
     arp: ArpTable,
-    /// Echo replies the ping waiter expects, filed by the poll
-    /// dispatch. A one-slot scratch: one ping at a time.
     ping_reply: Option<(u16, u16)>,
-    /// Datagrams the DHCP exchange loop is waiting on: source and the
-    /// raw packet, filed by the poll dispatch. `None` when no
-    /// exchange runs.
     dhcp_waiter: Option<Vec<(Ipv4, Vec<u8>)>>,
-    /// The next ephemeral port, wrapping; single-owner access.
     next_port: u16,
-    /// The TCP registry, cut once in `new`.
     tcp: SlabCache<TcpSock, 4>,
-    /// The UDP registry, cut once in `new`.
     udp: SlabCache<UdpSock, 4>,
 }
 
 impl NetStack {
-    /// Builds the stack for a probed card's MAC. The slab regions cut
-    /// here are permanent for as long as the stack lives - claim the
-    /// stack before any baseline a no-leak check compares.
     pub fn new(mac: Option<Mac>) -> Self {
         Self {
             mac,
@@ -194,7 +136,6 @@ impl NetStack {
         }
     }
 
-    /// The lease the DHCP exchange settled, if it ran.
     pub fn lease(&self) -> Option<Lease> {
         self.lease
     }
@@ -213,11 +154,7 @@ impl NetStack {
         port
     }
 
-    // ---- the poll engine ----
 
-    /// Drains every inbound frame the host buffers, dispatching each
-    /// by Ethernet type. Idempotent: callers poll freely, a quiet wire
-    /// does nothing.
     pub fn poll(&mut self, host: &mut impl NetHost) {
         let mut frame = [0u8; 2048];
         loop {
@@ -231,7 +168,6 @@ impl NetStack {
         }
     }
 
-    /// Dispatches one Ethernet frame by its type word.
     fn dispatch(&mut self, host: &mut impl NetHost, frame: &[u8]) {
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
@@ -241,12 +177,8 @@ impl NetStack {
         }
     }
 
-    // ---- ARP ----
 
-    /// Parses an inbound ARP packet: learns the sender, answers
-    /// requests for our own address.
     fn handle_arp(&mut self, host: &mut impl NetHost, pkt: &[u8]) {
-        // Hardware 1 / protocol 0x0800, hw addr 6, proto addr 4.
         if u16::from_be_bytes([pkt[0], pkt[1]]) != 1
             || u16::from_be_bytes([pkt[2], pkt[3]]) != ET_IPV4
         {
@@ -262,7 +194,6 @@ impl NetStack {
         }
     }
 
-    /// Builds and sends an ARP reply.
     fn arp_reply(&mut self, host: &mut impl NetHost, to: Mac, to_ip: Ipv4) -> Result<(), NetError> {
         let mac = self.our_mac().ok_or(NetError::NoCard)?;
         let ip = self.our_ip().ok_or(NetError::NoLease)?;
@@ -271,7 +202,7 @@ impl NetStack {
         pkt[2..4].copy_from_slice(&ET_IPV4.to_be_bytes());
         pkt[4] = 6;
         pkt[5] = 4;
-        pkt[6..8].copy_from_slice(&2u16.to_be_bytes()); // reply
+        pkt[6..8].copy_from_slice(&2u16.to_be_bytes());
         pkt[8..14].copy_from_slice(&mac.0);
         pkt[14..18].copy_from_slice(&ip.0);
         pkt[18..24].copy_from_slice(&to.0);
@@ -279,7 +210,6 @@ impl NetStack {
         self.send_eth(host, ET_ARP, &pkt, to)
     }
 
-    /// Broadcasts an ARP request for `ip`.
     fn arp_request(&mut self, host: &mut impl NetHost, ip: Ipv4) -> Result<(), NetError> {
         let mac = self.our_mac().ok_or(NetError::NoCard)?;
         let ours = self.our_ip().ok_or(NetError::NoLease)?;
@@ -288,16 +218,13 @@ impl NetStack {
         pkt[2..4].copy_from_slice(&ET_IPV4.to_be_bytes());
         pkt[4] = 6;
         pkt[5] = 4;
-        pkt[6..8].copy_from_slice(&1u16.to_be_bytes()); // request
+        pkt[6..8].copy_from_slice(&1u16.to_be_bytes());
         pkt[8..14].copy_from_slice(&mac.0);
         pkt[14..18].copy_from_slice(&ours.0);
-        // Target MAC is unknown: zeros, the wire convention.
         pkt[24..28].copy_from_slice(&ip.0);
         self.send_eth(host, ET_ARP, &pkt, BROADCAST)
     }
 
-    /// Resolves an address, requesting and polling until the cache
-    /// has it or the deadline passes. Returns the last known MAC.
     pub fn arp_resolve(
         &mut self,
         host: &mut impl NetHost,
@@ -322,10 +249,7 @@ impl NetStack {
         }
     }
 
-    // ---- Ethernet + IPv4 ----
 
-    /// Wraps a payload in an Ethernet header and hands it to the
-    /// host's wire.
     fn send_eth(
         &mut self,
         host: &mut impl NetHost,
@@ -342,8 +266,6 @@ impl NetStack {
         host.send_frame(&frame).map_err(|_| NetError::NoCard)
     }
 
-    /// The ones'-complement checksum over 16-bit words, the one helper
-    /// every protocol header below shares.
     fn checksum(data: &[u8]) -> u16 {
         let mut sum = 0u32;
         let words = data.len() / 2;
@@ -360,10 +282,6 @@ impl NetStack {
         !(sum as u16)
     }
 
-    /// Sends one IPv4 datagram: header with a real checksum, then
-    /// payload. ARP resolves the next hop - the gateway for anything
-    /// not on our subnet, the wire broadcast for the broadcast
-    /// address itself.
     fn send_ipv4(
         &mut self,
         host: &mut impl NetHost,
@@ -371,10 +289,6 @@ impl NetStack {
         dst: Ipv4,
         payload: &[u8],
     ) -> Result<(), NetError> {
-        // DHCP bootstraps before any lease exists: its datagrams leave
-        // with the unspecified source address and the broadcast MAC,
-        // the shape the protocol prescribes. Everything else rides the
-        // lease and resolves the gateway through ARP.
         let (src, mac) = match self.lease {
             Some(lease) => {
                 let mac = if dst.0 == [255, 255, 255, 255] {
@@ -389,12 +303,12 @@ impl NetStack {
             None => return Err(NetError::NoLease),
         };
         let mut header = [0u8; 20];
-        header[0] = 0x45; // version 4, IHL 5
+        header[0] = 0x45;
         header[1] = 0;
         let total = (20 + payload.len()) as u16;
         header[2..4].copy_from_slice(&total.to_be_bytes());
-        header[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // don't fragment
-        header[8] = 64; // TTL
+        header[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        header[8] = 64;
         header[9] = protocol;
         header[12..16].copy_from_slice(&src.0);
         header[16..20].copy_from_slice(&dst.0);
@@ -406,9 +320,6 @@ impl NetStack {
         self.send_eth(host, ET_IPV4, &packet, mac)
     }
 
-    /// Parses an inbound IPv4 datagram and dispatches by protocol.
-    /// Only datagrams addressed to us (or broadcast) pass; everything
-    /// else is not this host's mail.
     fn handle_ipv4(&mut self, host: &mut impl NetHost, packet: &[u8]) {
         if packet[0] >> 4 != 4 {
             return;
@@ -425,8 +336,6 @@ impl NetStack {
         if !is_broadcast && Some(dst) != ours {
             return;
         }
-        // The header checksum must verify: a corrupt datagram is
-        // dropped, the same quiet discard IP does.
         let mut header = [0u8; 20];
         header.copy_from_slice(&packet[..20]);
         header[10..12].fill(0);
@@ -442,14 +351,10 @@ impl NetStack {
         }
     }
 
-    // ---- ICMP ----
 
-    /// Echo replies the ping waiter expects, filed by the poll
-    /// dispatch.
     fn handle_icmp(&mut self, host: &mut impl NetHost, src: Ipv4, body: &[u8]) {
         let kind = body[0];
         if kind == 8 && body.len() >= 8 {
-            // Echo request: mirror the rest of the packet back, type 0.
             let mut reply = Vec::with_capacity(body.len());
             reply.push(0);
             reply.push(0);
@@ -466,18 +371,16 @@ impl NetStack {
         }
     }
 
-    /// Sends an echo request and waits for its reply, polling in
-    /// between.
     pub fn ping(
         &mut self,
         host: &mut impl NetHost,
         dst: Ipv4,
         deadline: u64,
     ) -> Result<(), NetError> {
-        let id: u16 = 0x4E49; // "NI"
+        let id: u16 = 0x4E49;
         let seq = 1u16;
         let mut body = [0u8; 8 + 16];
-        body[0] = 8; // echo request
+        body[0] = 8;
         body[1] = 0;
         body[4..6].copy_from_slice(&id.to_be_bytes());
         body[6..8].copy_from_slice(&seq.to_be_bytes());
@@ -496,8 +399,6 @@ impl NetStack {
             if host.ticks() >= deadline {
                 return Err(NetError::TimedOut);
             }
-            // Re-send every few ticks: a dropped request must not
-            // stall the exchange past its deadline.
             if host.ticks() % 3 == 0 {
                 let sum = Self::checksum(&body);
                 body[2..4].copy_from_slice(&sum.to_be_bytes());
@@ -506,10 +407,7 @@ impl NetStack {
         }
     }
 
-    // ---- UDP + DHCP ----
 
-    /// Sends one UDP datagram: header with ports and length, checksum
-    /// over the pseudo-header shape IPv4 prescribes.
     fn send_udp(
         &mut self,
         host: &mut impl NetHost,
@@ -523,8 +421,6 @@ impl NetStack {
         header[0..2].copy_from_slice(&sport.to_be_bytes());
         header[2..4].copy_from_slice(&dport.to_be_bytes());
         header[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
-        // Checksum over pseudo-header + UDP header + payload, with the
-        // checksum field zero while summing.
         let mut pseudo = Vec::with_capacity(12 + 8 + payload.len());
         pseudo.extend_from_slice(&src.0);
         pseudo.extend_from_slice(&dst.0);
@@ -541,9 +437,6 @@ impl NetStack {
         self.send_ipv4(host, PROTO_UDP, dst, &datagram)
     }
 
-    /// Delivers one inbound UDP datagram: DHCP answers go to the
-    /// exchange's waiter, everything else lands in a matching
-    /// socket's queue.
     fn handle_udp(&mut self, _host: &mut impl NetHost, src: Ipv4, datagram: &[u8]) {
         if datagram.len() < 8 {
             return;
@@ -566,10 +459,7 @@ impl NetStack {
         }
     }
 
-    /// Walks the option field of a DHCP packet, past the magic cookie.
     fn dhcp_options(pkt: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-        // The BOOTP fixed part is 240 bytes; options start after the
-        // 4-byte magic cookie 0x63825363.
         let mut at = 240usize;
         core::iter::from_fn(move || {
             while at < pkt.len() {
@@ -578,7 +468,7 @@ impl NetStack {
                     return None;
                 }
                 if code == 0x00 {
-                    at += 1; // pad
+                    at += 1;
                     continue;
                 }
                 let len = usize::from(*pkt.get(at + 1)?);
@@ -590,7 +480,6 @@ impl NetStack {
         })
     }
 
-    /// Builds the fixed 240-byte BOOTP part + options for one message.
     fn dhcp_packet(
         mac: Mac,
         xid: u32,
@@ -599,13 +488,13 @@ impl NetStack {
         requested: Option<Ipv4>,
     ) -> Vec<u8> {
         let mut pkt = vec![0u8; 240];
-        pkt[0] = 1; // boot request
-        pkt[1] = 1; // ethernet hardware type
-        pkt[2] = 6; // hardware address length
+        pkt[0] = 1;
+        pkt[1] = 1;
+        pkt[2] = 6;
         pkt[4..8].copy_from_slice(&xid.to_be_bytes());
-        pkt[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
-        pkt[28..34].copy_from_slice(&mac.0); // chaddr
-        pkt[236..240].copy_from_slice(&0x63825363u32.to_be_bytes()); // magic
+        pkt[10..12].copy_from_slice(&0x8000u16.to_be_bytes());
+        pkt[28..34].copy_from_slice(&mac.0);
+        pkt[236..240].copy_from_slice(&0x63825363u32.to_be_bytes());
         let mut options = Vec::new();
         options.push(53u8);
         options.push(1);
@@ -620,24 +509,20 @@ impl NetStack {
             options.push(4);
             options.extend_from_slice(&requested.0);
         }
-        // The parameter list: subnet, router, dns, lease time, server id.
         options.push(55);
         options.push(4);
         options.extend_from_slice(&[1, 3, 6, 51]);
         options.push(0xFF);
         pkt.extend_from_slice(&options);
-        // Minimum BOOTP packet size the spec asks senders to pad to.
         while pkt.len() < 300 {
             pkt.push(0);
         }
         pkt
     }
 
-    /// The DHCP exchange: discover, offer, request, ack. Broadcast
-    /// frames only, so no ARP is needed before an address exists.
     pub fn dhcp_run(&mut self, host: &mut impl NetHost, deadline: u64) -> Result<Lease, NetError> {
         let mac = self.our_mac().ok_or(NetError::NoCard)?;
-        let xid = 0x4E495649; // "NIVI"
+        let xid = 0x4E495649;
         self.dhcp_waiter = Some(Vec::new());
         let result = self.dhcp_exchange(host, mac, xid, deadline);
         self.dhcp_waiter = None;
@@ -693,8 +578,7 @@ impl NetStack {
         Ok(lease)
     }
 
-    /// One round: send, then poll until a matching offer/ack arrives.
-    #[allow(clippy::too_many_arguments)] // the BOOTP wire shape, field by field
+    #[allow(clippy::too_many_arguments)]
     fn dhcp_round(
         &mut self,
         host: &mut impl NetHost,
@@ -759,10 +643,7 @@ impl NetStack {
         }
     }
 
-    // ---- TCP ----
 
-    /// Builds and sends one TCP segment: header, checksum over the
-    /// pseudo-header shape, IPv4 payload.
     #[allow(clippy::too_many_arguments)]
     fn send_tcp(
         &mut self,
@@ -781,10 +662,9 @@ impl NetStack {
         header[2..4].copy_from_slice(&dport.to_be_bytes());
         header[4..8].copy_from_slice(&seq.to_be_bytes());
         header[8..12].copy_from_slice(&ack.to_be_bytes());
-        header[12] = 5 << 4; // data offset 5 words, no options
+        header[12] = 5 << 4;
         header[13] = flags;
-        header[14..16].copy_from_slice(&0x4000u16.to_be_bytes()); // window
-                                                                  // Checksum with the field zero, over pseudo + header + payload.
+        header[14..16].copy_from_slice(&0x4000u16.to_be_bytes());
         let mut pseudo = Vec::with_capacity(12 + 20 + payload.len());
         pseudo.extend_from_slice(&src.0);
         pseudo.extend_from_slice(&dst.0);
@@ -801,7 +681,6 @@ impl NetStack {
         self.send_ipv4(host, PROTO_TCP, dst, &segment)
     }
 
-    /// A parsed inbound TCP segment: everything `handle_tcp` decides by.
     fn parse_tcp(seg: &[u8]) -> TcpSeg<'_> {
         let data_offset = usize::from(seg[12] >> 4) * 4;
         TcpSeg {
@@ -814,9 +693,6 @@ impl NetStack {
         }
     }
 
-    /// Reserves a TCP socket slot: no connection yet, just the slot
-    /// and its port, the `socket` half of the ABI. `tcp_connect`
-    /// aims it.
     pub fn tcp_socket(&mut self) -> Result<usize, NetError> {
         let port = self.alloc_port();
         self.tcp
@@ -834,14 +710,10 @@ impl NetStack {
             .ok_or(NetError::OutOfSockets)
     }
 
-    /// Frees a reserved-but-never-connected slot, buffers and all.
     pub fn tcp_abandon(&mut self, slot: usize) {
         let _ = self.tcp.free(slot);
     }
 
-    /// Opens a connection from a reserved slot: SYN, wait for
-    /// SYN-ACK, ACK back. On success the slot id rides the return;
-    /// the caller keeps it in its fd.
     pub fn tcp_connect(
         &mut self,
         host: &mut impl NetHost,
@@ -861,7 +733,7 @@ impl NetStack {
                 let isn = (host.ticks() as u32).wrapping_mul(1103515245) | 1;
                 sock.state = TcpState::SynSent;
                 sock.remote = (dst, dst_port);
-                sock.snd_next = isn.wrapping_add(1); // SYN consumes one sequence
+                sock.snd_next = isn.wrapping_add(1);
                 setup = Ok((sock.local_port, isn));
             });
             setup?
@@ -889,7 +761,6 @@ impl NetStack {
                         expired = true;
                     }
                 }
-                // Closed and FinSent cannot happen before Established.
                 TcpState::Closed | TcpState::FinSent => {
                     verdict = Some(Err(NetError::InvalidArgument));
                 }
@@ -906,10 +777,6 @@ impl NetStack {
         }
     }
 
-    /// Sends bytes on an established connection, chunked to the MSS.
-    /// Each chunk waits for the peer's ACK before the next goes out -
-    /// one outstanding send keeps the accounting trivial and slirp
-    /// answers immediately.
     pub fn tcp_send(
         &mut self,
         host: &mut impl NetHost,
@@ -956,7 +823,6 @@ impl NetStack {
                 FLAG_ACK | FLAG_PSH,
                 chunk,
             )?;
-            // Wait for the ack that covers the chunk.
             loop {
                 host.yield_now();
                 self.poll(host);
@@ -978,8 +844,6 @@ impl NetStack {
         Ok(sent)
     }
 
-    /// Reads bytes a connection delivered, blocking until some arrive
-    /// or the peer closed. Zero means the peer's FIN already drained.
     pub fn tcp_recv(
         &mut self,
         host: &mut impl NetHost,
@@ -1006,10 +870,6 @@ impl NetStack {
         }
     }
 
-    /// Closes a connection: FIN out, wait for the peer's own FIN and
-    /// the ack of ours, then free the slot and every buffer it held.
-    /// A peer that never answers is force-freed at the deadline - the
-    /// memory must come back either way.
     pub fn tcp_close(&mut self, host: &mut impl NetHost, slot: usize) {
         let deadline = host.ticks() + ticks_from_ms(2000);
         let (src, remote, sock_seq, sock_ack, local_port) = {
@@ -1046,18 +906,15 @@ impl NetStack {
             host.yield_now();
             self.poll(host);
             if !self.tcp.taken(slot) {
-                return; // the dispatch freed it: our FIN acked, its FIN too
+                return;
             }
             if host.ticks() >= deadline {
-                let _ = self.tcp.free(slot); // force-free: buffers and all
+                let _ = self.tcp.free(slot);
                 return;
             }
         }
     }
 
-    /// Answers one inbound TCP segment for the socket it belongs to.
-    /// Segments for unknown sockets are dropped quietly - there is no
-    /// listener to reset.
     fn handle_tcp(&mut self, host: &mut impl NetHost, src: Ipv4, seg: &[u8]) {
         let parsed = Self::parse_tcp(seg);
         let slot = self.tcp.find_taken(&|sock: &TcpSock| {
@@ -1070,10 +927,10 @@ impl NetStack {
             return;
         };
         if parsed.flags & FLAG_RST != 0 {
-            let _ = self.tcp.free(slot); // the peer refused: buffers freed
+            let _ = self.tcp.free(slot);
             return;
         }
-        let mut action: Option<(u32, u32, u8)> = None; // seq, ack, flags
+        let mut action: Option<(u32, u32, u8)> = None;
         let mut free_slot = false;
         self.tcp.with(slot, |sock| match sock.state {
             TcpState::Closed => {}
@@ -1086,7 +943,6 @@ impl NetStack {
             }
             TcpState::Established => {
                 if parsed.flags & FLAG_ACK != 0 {
-                    // One send in flight: an ack past its start retires it.
                     let retire = match sock.unacked {
                         Some((start, _)) => {
                             parsed.ack.wrapping_sub(start) <= 0x7FFF_FFFF && parsed.ack != start
@@ -1098,19 +954,9 @@ impl NetStack {
                     }
                 }
                 if !parsed.payload.is_empty() {
-                    // Only PSH-carrying segments carry data on this
-                    // wire: pure ACK/FIN segments report a payload
-                    // length from the bounce-buffer tail, not the wire
-                    // - appending it would feed the caller zeros.
                     if parsed.flags & FLAG_PSH == 0 {
                         action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
                     } else {
-                        // The peer's retransmit may OVERLAP data we
-                        // already consumed: its buffer starts before
-                        // our rcv_next. The peer's bytes are the
-                        // authority on this window - overwrite
-                        // whatever tail the buffer holds, append the
-                        // fresh part.
                         let head = sock.rcv_next.wrapping_sub(parsed.seq) as usize;
                         if head < parsed.payload.len() {
                             let overlap = head.min(sock.rx.len());
@@ -1119,15 +965,9 @@ impl NetStack {
                             sock.rx.extend_from_slice(fresh);
                             sock.rcv_next = sock.rcv_next.wrapping_add(fresh.len() as u32);
                         }
-                        // Fully stale (head >= len): drop silently - an
-                        // ack here only feeds the peer's retransmit
-                        // loop.
                         action = Some((sock.snd_next, sock.rcv_next, FLAG_ACK));
                     }
                 }
-                // The FIN only counts once every byte before it is in
-                // - an out-of-order FIN is ignored, the peer's
-                // retransmits will bring the rest.
                 if parsed.flags & FLAG_FIN != 0
                     && parsed.payload.is_empty()
                     && parsed.seq == sock.rcv_next
@@ -1138,8 +978,6 @@ impl NetStack {
                 }
             }
             TcpState::FinSent => {
-                // Our FIN acked and the peer's FIN seen: the connection
-                // is whole, the slot and its buffers go home.
                 let our_fin_acked = parsed.flags & FLAG_ACK != 0
                     && parsed.ack.wrapping_sub(sock.fin_seq) <= 0x7FFF_FFFF
                     && parsed.ack.wrapping_sub(sock.fin_seq.wrapping_add(1)) <= 0x7FFF_FFFF;
@@ -1172,11 +1010,7 @@ impl NetStack {
         }
     }
 
-    // ---- UDP sockets ----
 
-    /// Opens a UDP socket slot. The port binds lazily: an unbound
-    /// socket takes its ephemeral port at first send, the way Linux
-    /// does.
     pub fn udp_socket(&mut self) -> Result<usize, NetError> {
         self.udp
             .alloc(|| UdpSock {
@@ -1187,7 +1021,6 @@ impl NetStack {
             .ok_or(NetError::OutOfSockets)
     }
 
-    /// Binds a UDP socket to a port.
     pub fn udp_bind(&mut self, slot: usize, port: u16) -> Result<(), NetError> {
         let mut outcome = Err(NetError::InvalidArgument);
         self.udp.with(slot, |sock| {
@@ -1197,8 +1030,6 @@ impl NetStack {
         outcome
     }
 
-    /// Aims a UDP socket at a default remote, the `connect` of
-    /// datagrams: later sends without an explicit destination go here.
     pub fn udp_connect(&mut self, slot: usize, remote: Ipv4, port: u16) -> Result<(), NetError> {
         let mut outcome = Err(NetError::InvalidArgument);
         self.udp.with(slot, |sock| {
@@ -1208,8 +1039,6 @@ impl NetStack {
         outcome
     }
 
-    /// Sends one datagram: `dest` overrides the socket's default
-    /// remote.
     pub fn udp_sendto(
         &mut self,
         host: &mut impl NetHost,
@@ -1218,9 +1047,6 @@ impl NetStack {
         dest: Option<(Ipv4, u16)>,
     ) -> Result<usize, NetError> {
         let lease = self.lease.ok_or(NetError::NoLease)?;
-        // An unbound socket takes its ephemeral port here, the way
-        // Linux does - the port is drawn before the slot opens, so
-        // the closure below touches only the slot.
         let current = self.udp.with(slot, |sock| sock.local_port);
         let ephemeral = if current == Some(0) {
             Some(self.alloc_port())
@@ -1245,8 +1071,6 @@ impl NetStack {
         Ok(data.len())
     }
 
-    /// Receives one datagram: source address (if the caller wants it)
-    /// and the bytes, blocking until one arrives.
     pub fn udp_recvfrom(
         &mut self,
         host: &mut impl NetHost,
@@ -1270,20 +1094,17 @@ impl NetStack {
         }
     }
 
-    /// Frees a UDP socket slot and its queue.
     pub fn udp_close(&mut self, slot: usize) {
         let _ = self.udp.free(slot);
     }
 }
 
-/// TCP header flags this client sends and watches.
 const FLAG_FIN: u8 = 0x01;
 const FLAG_SYN: u8 = 0x02;
 const FLAG_RST: u8 = 0x04;
 const FLAG_PSH: u8 = 0x08;
 const FLAG_ACK: u8 = 0x10;
 
-/// A parsed inbound TCP segment's fields, wire order.
 struct TcpSeg<'a> {
     sport: u16,
     dport: u16,
@@ -1293,37 +1114,26 @@ struct TcpSeg<'a> {
     payload: &'a [u8],
 }
 
-/// One DHCP round's answer: the offered address, the server id and
-/// the raw packet, whose option field carries subnet/router/dns.
 struct DhcpReply {
     yiaddr: Ipv4,
     server: Ipv4,
     raw: Vec<u8>,
 }
 
-// ---- host tests ----
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The ones'-complement checksum: odd tails ride as a high byte,
-    /// carries fold back, the result flips. The RFC 1071 worked
-    /// example sums to 0xDDF2 - the checksum is its complement,
-    /// 0x220D, the value the header carries.
     #[test]
     fn checksum_matches_the_reference_shape() {
-        // RFC 1071's worked example: 0001 f203 f4f5 f6f7 sums to ddf2.
         let data = [0x00, 0x01, 0xF2, 0x03, 0xF4, 0xF5, 0xF6, 0xF7];
         assert_eq!(NetStack::checksum(&data), 0x220D);
-        // An odd length pads the last byte high.
         let odd = [0x01, 0x02, 0x03];
         assert_eq!(NetStack::checksum(&odd), 0xFBFD);
         assert_eq!(NetStack::checksum(&[0u8; 8]), 0xFFFF);
     }
 
-    /// The TCP parser reads the wire order fields the state machine
-    /// decides by, and the data offset skips options.
     #[test]
     fn tcp_segments_parse_wire_order() {
         let mut seg = [0u8; 24];
@@ -1333,7 +1143,7 @@ mod tests {
         seg[8..12].copy_from_slice(&0x1234_5678u32.to_be_bytes());
         seg[12] = 5 << 4;
         seg[13] = FLAG_SYN | FLAG_ACK;
-        seg[20..24].copy_from_slice(&[9, 9, 9, 9]); // past the header
+        seg[20..24].copy_from_slice(&[9, 9, 9, 9]);
         let parsed = NetStack::parse_tcp(&seg);
         assert_eq!(parsed.sport, 443);
         assert_eq!(parsed.dport, 51000);
@@ -1343,7 +1153,6 @@ mod tests {
         assert_eq!(parsed.payload, &[9, 9, 9, 9]);
     }
 
-    /// The ARP table learns, refreshes and never grows past its slots.
     #[test]
     fn arp_table_learns_and_rotates() {
         let mut table = ArpTable::EMPTY;
@@ -1352,7 +1161,6 @@ mod tests {
         table.learn(a, Mac([1, 2, 3, 4, 5, 6]));
         table.learn(b, Mac([7, 8, 9, 10, 11, 12]));
         assert_eq!(table.lookup(a), Some(Mac([1, 2, 3, 4, 5, 6])));
-        // A re-learn refreshes in place, no duplicate.
         table.learn(a, Mac([13, 14, 15, 16, 17, 18]));
         assert_eq!(table.lookup(a), Some(Mac([13, 14, 15, 16, 17, 18])));
         let distinct = table
@@ -1362,17 +1170,12 @@ mod tests {
             .map(|e| e.0)
             .collect::<Vec<_>>();
         assert_eq!(distinct.len(), 2);
-        // Overflow rotates: the oldest entry gives way, no panic.
         for octet in 4..12u8 {
             table.learn(Ipv4([10, 0, 2, octet]), Mac([octet; 6]));
         }
         assert!(table.lookup(b).is_none());
     }
 
-    /// DHCP options walk: pad bytes skip, the terminator stops, and a
-    /// truncated length never reads past the packet. The packet below
-    /// is the real shape: the magic cookie closes the fixed part at
-    /// 236..240, options start at 240.
     #[test]
     fn dhcp_options_walk_pads_and_terminator() {
         let mut pkt = vec![0u8; 236];
@@ -1380,7 +1183,7 @@ mod tests {
         pkt.push(53);
         pkt.push(1);
         pkt.push(5);
-        pkt.push(0x00); // pad
+        pkt.push(0x00);
         pkt.push(54);
         pkt.push(4);
         pkt.extend_from_slice(&[10, 0, 2, 2]);

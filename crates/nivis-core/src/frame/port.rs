@@ -1,13 +1,8 @@
-//! x86 port I/O for frame-internal drivers. Not exposed outside the frame.
-
 #[cfg(target_arch = "x86_64")]
 use core::arch::asm;
 
-/// Writes one byte to an I/O port.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn outb(port: u16, value: u8) {
-    // Port I/O is a pure hardware side effect and does not alias any
-    // Rust-visible memory, hence `nomem` is sound here.
     unsafe {
         asm!(
             "out dx, al",
@@ -18,7 +13,6 @@ pub(crate) fn outb(port: u16, value: u8) {
     }
 }
 
-/// Reads one byte from an I/O port.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn inb(port: u16) -> u8 {
     let value: u8;
@@ -33,7 +27,6 @@ pub(crate) fn inb(port: u16) -> u8 {
     value
 }
 
-/// Writes one 16-bit word to an I/O port.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn outw(port: u16, value: u16) {
     unsafe {
@@ -46,7 +39,6 @@ pub(crate) fn outw(port: u16, value: u16) {
     }
 }
 
-/// Reads one 16-bit word from an I/O port.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn inw(port: u16) -> u16 {
     let value: u16;
@@ -61,8 +53,6 @@ pub(crate) fn inw(port: u16) -> u16 {
     value
 }
 
-/// Writes one 32-bit word to an I/O port: the PCI config and virtio
-/// register choreography both talk in 32-bit chunks.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn outl(port: u16, value: u32) {
     unsafe {
@@ -75,7 +65,6 @@ pub(crate) fn outl(port: u16, value: u32) {
     }
 }
 
-/// Reads one 32-bit word from an I/O port.
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn inl(port: u16) -> u32 {
     let value: u32;

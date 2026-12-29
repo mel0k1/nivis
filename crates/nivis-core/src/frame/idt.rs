@@ -1,48 +1,17 @@
-//! The interrupt descriptor table: the frame primitive for exceptions
-//! and hardware interrupts.
-//!
-//! Phase 2 needs exactly one thing from the CPU: when something goes
-//! wrong, the machine must stop with an explanation instead of resetting
-//! silently. All 32 x86-64 exceptions get registered. Phase 3 adds the
-//! interrupt half: the remapped PIC delivers its 16 lines at vectors
-//! 32..48, and the scheduler raises a software interrupt to park the
-//! running thread. Both arrive through the same stubs and the same
-//! [`TrapFrame`] the exceptions use.
-//!
-//! The assembly stubs below save the general purpose registers, push the
-//! vector number and an error code (the CPU's own where it has one, zero
-//! elsewhere), then call the Rust dispatcher with a [`TrapFrame`]. No
-//! `x86-interrupt` ABI: the stubs are plain `asm`, so the frame carries
-//! no unstable features and the frame layout is exactly what the stubs
-//! push.
-
 use super::sync::SpinLock;
 use super::{FrameError, FrameResult};
 
-/// The x86-64 exception vectors a handler can be registered for.
 pub const EXCEPTION_COUNT: u8 = 32;
 
-/// First vector of the remapped PIC: IRQ0 (the timer) lands here.
 pub const IRQ_VECTOR_BASE: u8 = 32;
 
-/// The 16 lines the remapped 8259 pair delivers, vectors 32..48.
 pub const IRQ_VECTOR_COUNT: u8 = 16;
 
-/// Software interrupt the scheduler raises to park the running thread:
-/// the CPU builds the same frame a hardware IRQ would, and the handler
-/// switches to the next ready task. A dedicated vector, so yields never
-/// masquerade as timer ticks.
 pub const SOFTWARE_YIELD_VECTOR: u8 = 64;
 
-/// The code segment the CPU is executing in right now: the selector the
-/// boot protocol loaded, whatever number it chose. The interrupt gates
-/// must run at that segment, and hardcoding it has bitten once already -
-/// Limine 12 runs the kernel at CS 0x28, older setups at 0x08. Reading
-/// the register beats owning a GDT layout we do not.
 #[cfg(target_arch = "x86_64")]
 pub fn current_cs() -> u16 {
     let cs: u16;
-    // A `mov` from a segment register touches no Rust-visible memory.
     unsafe {
         core::arch::asm!(
             "mov {:x}, cs",
@@ -53,29 +22,15 @@ pub fn current_cs() -> u16 {
     cs
 }
 
-/// Non-x86 builds only reach this through host tests; there is no GDT.
 #[cfg(not(target_arch = "x86_64"))]
 pub fn current_cs() -> u16 {
     0x08
 }
 
-/// Vectors whose CPU frame carries an error code (SDM vol. 3, table 6-8):
-/// double fault, invalid TSS, segment not present, stack fault, general
-/// protection, page fault, alignment check, control protection,
-/// virtualization exception, security exception.
 pub const fn pushes_error_code(vector: u8) -> bool {
     matches!(vector, 8 | 10..=14 | 17 | 21 | 29 | 30)
 }
 
-/// Register state a stub leaves on the stack, CPU frame included.
-///
-/// The fields list memory in ascending address order, which is also the
-/// order the stub pushes: the CPU frame (rip..ss) went down first, the
-/// stub adds vector, error code and the saved registers on top, so the
-/// last push lands `rax` at the lowest address, right where `rsp` points
-/// when the dispatcher runs. One wrong field and every fault diagnosis
-/// lies - the layout test below pins the order against a synthetic
-/// pushed frame.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct TrapFrame {
@@ -94,39 +49,17 @@ pub struct TrapFrame {
     pub r13: u64,
     pub r14: u64,
     pub r15: u64,
-    /// Vector number, pushed by the stub itself.
     pub vector: u64,
-    /// Error code: the CPU's where it pushes one, zero elsewhere.
     pub error_code: u64,
-    /// Instruction pointer of the faulting instruction.
     pub rip: u64,
-    /// Code segment selector.
     pub cs: u64,
-    /// Flags register.
     pub rflags: u64,
-    /// Stack pointer before the exception.
     pub rsp: u64,
-    /// Stack segment selector.
     pub ss: u64,
 }
 
-/// A handler a registered vector runs. `cr2` carries the faulting
-/// address for page faults and is meaningless elsewhere.
 pub type Handler = fn(&TrapFrame, u64);
 
-/// Builds the synthetic frame a new task starts its life from.
-///
-/// The words land on the task's fresh kernel stack, laid out exactly as
-/// a stub leaves a frame, so the resume path treats a never-run task
-/// like any preempted one. `trampoline` is where `iretq` jumps to; the
-/// SysV convention puts the call arguments in `rdi`/`rsi`, so the
-/// trampoline receives the entry function and its argument through the
-/// restored registers. `stack_top` is the first byte past the task's
-/// stack buffer; the frame sits at its very end on a 16-byte boundary so
-/// the trampoline starts on an aligned stack.
-///
-/// Returns the 22 words in struct order plus the address to park the
-/// task at (the frame's lowest byte, where `rsp` points).
 pub fn initial_frame_words(
     stack_top: usize,
     trampoline: usize,
@@ -139,51 +72,34 @@ pub fn initial_frame_words(
     let aligned_top = stack_top & !0xf;
     let frame_addr = aligned_top - core::mem::size_of::<TrapFrame>();
     let mut words = [0u64; 22];
-    words[4] = entry_arg; // rsi
-    words[5] = entry as u64; // rdi
-    words[17] = trampoline as u64; // rip
+    words[4] = entry_arg;
+    words[5] = entry as u64;
+    words[17] = trampoline as u64;
     words[18] = cs as u64;
     words[19] = rflags;
-    words[20] = aligned_top as u64; // rsp
+    words[20] = aligned_top as u64;
     words[21] = ss as u64;
     (words, frame_addr)
 }
 
-/// Returns the address to park an interrupt frame at.
-///
-/// A frame that caught a thread in ring 3 sits on the TSS interrupt
-/// stack - one landing zone shared by every ring-3 entry - and must move
-/// onto the thread's own kernel stack before it can be parked: the next
-/// interrupt from user mode would otherwise overwrite a sleeping
-/// thread's context. Kernel frames stay where their stub pushed them.
-///
-/// `kernel_stack_top` is the interrupted thread's kernel stack top; the
-/// frame is written just below it, where the syscall entry stub builds
-/// its frames too - the two never coexist, because a parked thread is
-/// not running and a running thread's last frame was already popped.
 pub fn parked_frame_at(frame: &TrapFrame, kernel_stack_top: usize) -> usize {
     let addr = core::ptr::from_ref(frame) as usize;
     if frame.cs & 3 != 3 {
         return addr;
     }
     let dst = kernel_stack_top - core::mem::size_of::<TrapFrame>();
-    // TEMP debug via raw write log through serial is unavailable in the
-    // frame; the caller logs the relocation itself.
     unsafe {
         core::ptr::write(dst as *mut TrapFrame, *frame);
     }
     dst
 }
 
-/// One 16-byte interrupt gate (SDM vol. 3, figure 6-7).
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy)]
 struct Gate {
     offset_low: u16,
     selector: u16,
-    /// IST slot (0: run on the interrupted stack) in the low bits.
     ist_and_reserved: u8,
-    /// Type and attributes: 0x8e is present | 64-bit interrupt gate.
     type_attr: u8,
     offset_mid: u16,
     offset_high: u32,
@@ -201,7 +117,6 @@ impl Gate {
         reserved: 0,
     };
 
-    /// An interrupt gate into kernel code at `target`.
     fn interrupt(target: usize, selector: u16) -> Self {
         Self {
             offset_low: target as u16,
@@ -214,7 +129,6 @@ impl Gate {
         }
     }
 
-    /// The handler address the gate encodes.
     #[cfg(test)]
     fn target(self) -> usize {
         (self.offset_high as usize) << 32
@@ -223,14 +137,12 @@ impl Gate {
     }
 }
 
-/// LIDT operand: 16-bit limit, 64-bit base, packed with no padding.
 #[repr(C, packed)]
 struct Descriptor {
     limit: u16,
     base: u64,
 }
 
-/// Gates and handlers, set up before `load` and read by the dispatcher.
 struct State {
     gates: [Gate; 256],
     handlers: [Option<Handler>; 256],
@@ -247,14 +159,6 @@ impl State {
 
 static STATE: SpinLock<State> = SpinLock::new(State::new());
 
-/// Emits one stub without a CPU error code: the stub pushes a zero in
-/// its place, so every vector sees the same [`TrapFrame`] shape.
-///
-/// The frame builds bottom-up in struct order: error code first, then
-/// the vector, then the registers descending - the last push lands rax
-/// at the lowest address. An interrupt may fire at any instruction, so
-/// the stack pointer is realigned before the call: the dispatcher is a
-/// Rust function and may spill with aligned SSE moves.
 macro_rules! plain_stub {
     ($name:ident, $vector:literal) => {
         ::core::arch::global_asm!(
@@ -282,9 +186,6 @@ macro_rules! plain_stub {
     };
 }
 
-/// Same, for vectors the CPU pushes an error code for: the code is
-/// already on the stack under rip, and the stub drops both it and the
-/// vector it pushed itself before `iretq`.
 macro_rules! err_stub {
     ($name:ident, $vector:literal) => {
         ::core::arch::global_asm!(
@@ -311,8 +212,6 @@ macro_rules! err_stub {
     };
 }
 
-/// The stub address table: one arm per emitted stub, so registering a
-/// vector without its stub is a compile error away, not a linker one.
 macro_rules! stub_symbols {
     ($($vector:literal => $name:ident),* $(,)?) => {
         unsafe extern "C" {
@@ -365,7 +264,6 @@ err_stub!(nivis_stub_29, 29);
 err_stub!(nivis_stub_30, 30);
 plain_stub!(nivis_stub_31, 31);
 
-// The remapped PIC delivers its sixteen lines here, IRQ0 at 32.
 plain_stub!(nivis_stub_32, 32);
 plain_stub!(nivis_stub_33, 33);
 plain_stub!(nivis_stub_34, 34);
@@ -383,7 +281,6 @@ plain_stub!(nivis_stub_45, 45);
 plain_stub!(nivis_stub_46, 46);
 plain_stub!(nivis_stub_47, 47);
 
-// The scheduler's software trap: same shape as an IRQ frame.
 plain_stub!(nivis_stub_64, 64);
 
 stub_symbols!(
@@ -438,12 +335,6 @@ stub_symbols!(
     64 => nivis_stub_64,
 );
 
-/// Registers `handler` for an exception vector and arms its gate.
-///
-/// Fails for anything outside the exception range. Every vector 0..32
-/// has a stub, so a registered gate always has code behind it; the CPU
-/// reads the table from memory on every exception, so handlers may be
-/// added after `load` too.
 pub fn set_exception(vector: u8, handler: Handler) -> FrameResult<()> {
     if vector >= EXCEPTION_COUNT {
         return Err(FrameError::InvalidArgument);
@@ -457,13 +348,6 @@ pub fn set_exception(vector: u8, handler: Handler) -> FrameResult<()> {
     Ok(())
 }
 
-/// Registers `handler` for an interrupt vector and arms its gate.
-///
-/// Accepts the remapped PIC range (vectors 32..48) and the scheduler's
-/// software trap at [`SOFTWARE_YIELD_VECTOR`]. Every accepted vector has
-/// a stub, so a registered gate always has code behind it; the CPU reads
-/// the table from memory on every interrupt, so handlers may be added
-/// after `load` too.
 pub fn set_irq(vector: u8, handler: Handler) -> FrameResult<()> {
     let pic_range = IRQ_VECTOR_BASE..IRQ_VECTOR_BASE + IRQ_VECTOR_COUNT;
     if !pic_range.contains(&vector) && vector != SOFTWARE_YIELD_VECTOR {
@@ -478,13 +362,6 @@ pub fn set_irq(vector: u8, handler: Handler) -> FrameResult<()> {
     Ok(())
 }
 
-/// Points the CPU at the table.
-///
-/// # Safety
-///
-/// The table lives in a `static` and stays pinned for the whole run; the
-/// kernel loads it once from `_start`, where the boot stack is active and
-/// every registered handler has a stack to run on.
 pub unsafe fn load() {
     let state = STATE.lock();
     let base = core::ptr::addr_of!(state.gates);
@@ -494,16 +371,10 @@ pub unsafe fn load() {
         base: base as u64,
     };
     unsafe {
-        // No `nomem`: the gate writes must be visible to the instruction.
         core::arch::asm!("lidt [{}]", in(reg) &descriptor, options(nostack));
     }
 }
 
-/// Rust side of the stubs: runs the handler registered for the vector.
-///
-/// The stubs call with the SysV convention they were written for: frame
-/// in `rdi`, CR2 in `rsi`. No handler means a bug in the frame or a
-/// stray exception - both deserve a loud stop, not a silent reset.
 extern "C" fn dispatch(frame: &TrapFrame, cr2: u64) {
     let vector = frame.vector as usize;
     let handler = if vector < 256 {
@@ -529,8 +400,6 @@ mod tests {
         for vector in 0..EXCEPTION_COUNT {
             assert!(stub_symbol(vector).is_some(), "vector {vector} has no stub");
         }
-        // Vectors past the exceptions are covered by the interrupt test
-        // below; nothing at all resolves at the very top of the space.
         assert!(stub_symbol(u8::MAX).is_none());
     }
 
@@ -544,7 +413,6 @@ mod tests {
             );
         }
         assert!(stub_symbol(SOFTWARE_YIELD_VECTOR).is_some());
-        // Vectors outside the two accepted ranges must not resolve.
         assert!(stub_symbol(48).is_none());
         assert!(stub_symbol(63).is_none());
         assert!(stub_symbol(65).is_none());
@@ -552,33 +420,27 @@ mod tests {
 
     #[test]
     fn error_code_classification_matches_the_sdm() {
-        assert!(pushes_error_code(14)); // page fault
-        assert!(pushes_error_code(13)); // general protection
-        assert!(pushes_error_code(8)); // double fault
-        assert!(pushes_error_code(29)); // virtualization exception
-        assert!(pushes_error_code(30)); // security exception
-        assert!(!pushes_error_code(0)); // divide by zero
-        assert!(!pushes_error_code(16)); // x87 floating point
-        assert!(!pushes_error_code(32)); // not an exception vector
+        assert!(pushes_error_code(14));
+        assert!(pushes_error_code(13));
+        assert!(pushes_error_code(8));
+        assert!(pushes_error_code(29));
+        assert!(pushes_error_code(30));
+        assert!(!pushes_error_code(0));
+        assert!(!pushes_error_code(16));
+        assert!(!pushes_error_code(32));
     }
 
     #[test]
     fn trap_frame_matches_the_stub_stack_layout() {
-        // 15 saved registers, the vector, the error code, then the five
-        // CPU-pushed words: rip, cs, rflags, rsp, ss.
         assert_eq!(core::mem::size_of::<TrapFrame>(), 22 * 8);
     }
 
     #[test]
     fn trap_frame_fields_match_the_push_order() {
-        // A synthetic frame exactly as a stub leaves it: the CPU frame
-        // went down first (rip..ss at the top), then vector, error code
-        // and registers - rax lands at the lowest address, where the
-        // struct's first field reads it.
         let words = [
-            1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, // rax..r15
-            100, 200, // vector, error code
-            300, 0x310, 400, 500, 600, // rip, cs, rflags, rsp, ss
+            1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+            100, 200,
+            300, 0x310, 400, 500, 600,
         ];
         assert_eq!(words.len(), core::mem::size_of::<TrapFrame>() / 8);
         let frame = unsafe { &*(words.as_ptr() as *const TrapFrame) };
@@ -620,9 +482,6 @@ mod tests {
 
     #[test]
     fn initial_frame_places_entry_and_keeps_the_stack_aligned() {
-        // A stack top that is not 16-aligned: the frame slides down to
-        // the nearest boundary, the restored rsp lands 16-aligned, and
-        // the entry convention reaches the trampoline through rdi/rsi.
         let (words, frame_addr) = initial_frame_words(0x8008, 0x1000, 0x2000, 42, 0x202, 0x08, 0);
         assert_eq!(frame_addr, 0x8000 - 176);
         let frame = unsafe { &*(words.as_ptr() as *const TrapFrame) };
@@ -633,12 +492,10 @@ mod tests {
         assert_eq!(frame.rflags, 0x202);
         assert_eq!(frame.rsp, 0x8000);
         assert_eq!(frame.ss, 0);
-        // Everything else stays zeroed: a fresh task starts clean.
         assert_eq!(frame.rax, 0);
         assert_eq!(frame.rbx, 0);
         assert_eq!(frame.vector, 0);
         assert_eq!(frame.error_code, 0);
-        // An aligned top needs no slide: the frame ends exactly there.
         let (_, top_aligned) = initial_frame_words(0x9000, 0x1000, 0x2000, 0, 0x202, 0x08, 0);
         assert_eq!(top_aligned, 0x9000 - 176);
     }

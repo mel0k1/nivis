@@ -1,38 +1,3 @@
-//! The procfs ray: `/proc` as a filesystem backend, generated on
-//! demand.
-//!
-//! Roadmap phase 5, part 4. Nothing here is stored: every lookup
-//! renders the process state the registry and scheduler hold right
-//! now, so a read always describes the process that owns it. The
-//! backend plugs into the VFS mount table the way ext2 did - the
-//! syscall layer never learns `/proc` exists; `open`, `read`,
-//! `getdents64` and `stat` work on it through the same `VfsNode`
-//! handles.
-//!
-//! # Layout
-//!
-//! The minimum the phase asks for and a real shell touches:
-//!
-//! - `/proc` - the root, one `<pid>` directory per live process plus
-//!   `self`
-//! - `/proc/self` - the calling process's directory. Linux mounts a
-//!   symlink whose target changes per reader; nivis resolves the
-//!   caller right in `lookup`, which runs in the caller's task
-//!   context, so every process sees its own records through `self` -
-//!   the observable behavior without a link that would lie once its
-//!   reading process died
-//! - `/proc/<pid>/cmdline` - the argv `execve` installed, NUL-
-//!   separated, no trailing newline
-//! - `/proc/<pid>/status` - `Name`, `State`, `Pid`, `PPid`,
-//!   `Threads: 1`: the columns `ps`, `top` and every wait-loop grep
-//!   reach for first
-//!
-//! Writes refuse with `EROFS` the way ext2 does. Locking stays in the
-//! registry's pattern: the renderer clones the state out under each
-//! lock, then formats outside it; lookups run in preemptible task
-//! context. A pid that exits between listing and open answers
-//! `NotFound`, the same race Linux surfaces.
-
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -44,23 +9,14 @@ use crate::sched;
 use crate::sig;
 use crate::vfs::{DT_DIR, DT_REG, FileSystem, FileType, VfsError, VfsNode, write_dirent};
 
-/// Node numbers `/proc` reports through `stat`: the root plus the
-/// per-process files carved from the pid. Stability across calls is
-/// what `ls` cares about, uniqueness is what it checks.
 const ROOT_INO: u64 = 1;
-/// The boot facts file's node number: fixed, outside the pid carving.
 const BOOT_INO: u64 = 2;
 
-/// A rendered file: content frozen at open time, the way `/proc` reads
-/// behave - a long `cat` on a dying process still sees a consistent
-/// snapshot.
 struct ProcFile {
     content: Vec<u8>,
     ino: u64,
 }
 
-/// A directory whose entry list was rendered at open time: the procfs
-/// root (`self` plus the live pids) or one pid's pair of files.
 struct DirNode {
     names: Vec<String>,
     types: Vec<u8>,
@@ -68,13 +24,9 @@ struct DirNode {
 }
 
 impl DirNode {
-    /// The procfs root, rendered now: the boot facts file, `self`,
-    /// then pids ascending.
     fn root() -> Self {
         let mut names = vec![String::from("bootinfo"), String::from("self")];
         let mut types = vec![DT_REG, DT_DIR];
-        // The caller's pid namespace spells the listing: local pids of
-        // its members only, the wall holding for `ls /proc`.
         names.extend(
             proc::ids_in_current_ns()
                 .iter()
@@ -88,7 +40,6 @@ impl DirNode {
         }
     }
 
-    /// One process's directory: the two files it serves.
     fn pid(pid: u64) -> Self {
         Self {
             names: vec![String::from("cmdline"), String::from("status")],
@@ -98,7 +49,6 @@ impl DirNode {
     }
 }
 
-/// The procfs backend: one instance, mounted at `/proc` at boot.
 pub struct ProcFs;
 
 impl FileSystem for ProcFs {
@@ -106,9 +56,6 @@ impl FileSystem for ProcFs {
         if path.is_empty() {
             return Ok(Arc::new(DirNode::root()));
         }
-        // The boot facts file: no pid in the path, rendered from the
-        // snapshot the boot recorded. Namespace-independent on purpose
-        // - the firmware is one fact no wall can rename.
         if path == "bootinfo" {
             return Ok(Arc::new(ProcFile {
                 ino: BOOT_INO,
@@ -119,13 +66,8 @@ impl FileSystem for ProcFs {
             Some((head, rest)) => (head, rest),
             None => (path, ""),
         };
-        // The pid in the path is the CALLER's namespace's: translated
-        // to the global id the registry serves. A local pid across the
-        // wall does not resolve - NotFound, not the process.
         let ns = proc::ns_of(sched::current_id());
         let (global, local) = match head {
-            // `self` runs in the caller's context, so the caller's id
-            // is the right target - see the module header.
             "self" => {
                 let global = sched::current_id();
                 let local = ns.as_ref().map_or(global, |n| n.pid.local_of(global));
@@ -143,8 +85,6 @@ impl FileSystem for ProcFs {
         let Some(entry) = proc::snapshot(global) else {
             return Err(VfsError::NotFound);
         };
-        // The node numbers and the status `Pid:` column speak the
-        // caller's local pid, so `ps` inside a namespace reads its own.
         match rest {
             "" => Ok(Arc::new(DirNode::pid(local))),
             "cmdline" => Ok(Arc::new(ProcFile {
@@ -176,21 +116,13 @@ impl FileSystem for ProcFs {
     }
 }
 
-/// The per-pid file node number: two files per pid, carved from the
-/// pid so `stat` pairs stay stable while the tree regenerates.
 fn file_ino(pid: u64, slot: u64) -> u64 {
     pid * 16 + slot + 3
 }
 
-/// `/proc/<pid>/status`, the columns `ps` reaches for first. The
-/// numbers come straight from the scheduler: state letter, parent,
-/// the one thread every nivis process carries.
 fn status_bytes(pid: u64, argv: &[String]) -> Vec<u8> {
     let (state, parent) = match sched::describe(pid) {
         Some(info) => (info.state, info.parent),
-        // The registry entry existed at lookup time; the task table
-        // should always agree. A missing task reads as a zombie - the
-        // state a dying process wears while its entry lingers.
         None => ("Z (zombie)", 0),
     };
     let mut text = String::new();
@@ -206,12 +138,6 @@ fn status_bytes(pid: u64, argv: &[String]) -> Vec<u8> {
     text.into_bytes()
 }
 
-/// `/proc/bootinfo`, the boot facts a ring-3 panel reads: firmware,
-/// bootloader, usable memory, framebuffer, and one `storage:` line per
-/// block device the drivers probed. Rendered live at every read, the
-/// procfs way - a driver that probes later shows up on the next read.
-/// The fetch applet prints these lines as its info column, so the
-/// panel grows new drivers without growing itself.
 fn bootinfo_bytes() -> Vec<u8> {
     let mut text = String::new();
     let _ = crate::banner::facts(|facts| {
@@ -319,7 +245,7 @@ impl VfsNode for DirNode {
                 self.types[position],
                 name,
             ) else {
-                break; // buffer full: a short read, the caller re-issues
+                break;
             };
             written += step;
             cursor = position as u64 + 1;

@@ -1,17 +1,3 @@
-//! The vDSO: one code page and one tick page, mapped once into the
-//! kernel's upper half and inherited by every address space in its
-//! copy, so `fork` and `execve` map nothing and the release walk,
-//! which frees the lower half only, cannot free the shared frames.
-//!
-//! The code page is a small honest ELF - ehdr, two PT_LOADs, `ET_DYN`,
-//! the blob at `e_entry`. A libc hunting `__vdso_clock_gettime`
-//! through PT_DYNAMIC finds none and falls back to the syscall. The
-//! blob answers any clock id from the same tick counter the handler
-//! reads. The tick page carries `{ magic, hz, sec, nsec }`; the
-//! scheduler's tick republishes the pair through the HHDM window -
-//! two aligned stores, atomic on x86-64, the worst tear one stale
-//! tick and never a backwards clock.
-
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use nivis_core::frame::{VirtAddr, phys_slice, phys_slice_mut};
@@ -21,49 +7,31 @@ use crate::pmem;
 use crate::sched::TICK_HZ;
 use crate::vmem;
 
-/// The code page's copy of the vector image; the frame carries it
-/// verbatim at boot.
 static VDSO_BASE: AtomicU64 = AtomicU64::new(0);
-/// The shared tick page's frame; `u64::MAX` until warm-up, the
-/// sentinel `publish` reads before the first map exists.
 static TICK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Where in the image the blob sits - also `e_entry` in the header.
 pub const ENTRY_OFF: u64 = 0x80;
-/// The tick page rides one page after the image, the offset the
-/// blob's displacements are baked against.
 const TICK_PAGE_OFF: u64 = 0x1000;
-/// Tick-page words: magic, hz, then the published pair.
 const WORD_MAGIC: u64 = 0;
 const WORD_HZ: u64 = 1;
 const WORD_SEC: u64 = 2;
 const WORD_NSEC: u64 = 3;
 const SEC_AT: u64 = TICK_PAGE_OFF + WORD_SEC * 8;
 const NSEC_AT: u64 = TICK_PAGE_OFF + WORD_NSEC * 8;
-/// The magic the applet reads before it trusts the pair.
 const MAGIC: u64 = u64::from_le_bytes(*b"nivs\0\0\0\0");
 
-/// The image size, one page: header, program headers, blob.
 const IMAGE_PAGES: usize = 4096;
 
-/// The load RIPs the displacements are measured from.
 const SEC_RIP: u64 = ENTRY_OFF + 7;
 const NSEC_RIP: u64 = SEC_RIP + 3 + 7;
-/// The two displacements, baked: tick-page field address minus RIP.
-/// `SEC_AT` already carries the page offset - adding it twice aimed
-/// the first run's load one page past the tick page.
 const SEC_DISP: u64 = SEC_AT - SEC_RIP;
 const NSEC_DISP: u64 = NSEC_AT - NSEC_RIP;
 
-/// The image: a real ELF64 header, two PT_LOAD program headers, and
-/// the clock blob at `ENTRY_OFF`. Const-built so the host tests pin
-/// every byte the applet's parser and the blob's caller lean on.
 static IMAGE: [u8; IMAGE_PAGES] = build_image();
 
 const fn build_image() -> [u8; IMAGE_PAGES] {
     let mut img = [0u8; IMAGE_PAGES];
 
-    // e_ident: ELF64, little-endian, current version, SysV ABI.
     img[0] = 0x7f;
     img[1] = b'E';
     img[2] = b'L';
@@ -72,7 +40,6 @@ const fn build_image() -> [u8; IMAGE_PAGES] {
     img[5] = 1;
     img[6] = 1;
     img[7] = 0;
-    // e_type ET_DYN, e_machine x86-64, e_version 1.
     img[16] = 3;
     img[17] = 0;
     img[18] = 0x3e;
@@ -81,21 +48,15 @@ const fn build_image() -> [u8; IMAGE_PAGES] {
     img[21] = 0;
     img[22] = 0;
     img[23] = 0;
-    // e_entry - the blob's offset; the applet jumps base + this.
     img[24] = ENTRY_OFF as u8;
     img[25] = (ENTRY_OFF >> 8) as u8;
     img[26] = (ENTRY_OFF >> 16) as u8;
     img[27] = (ENTRY_OFF >> 24) as u8;
-    // e_phoff - the program headers follow the ehdr.
     img[32] = 64;
-    // e_ehsize 64, e_phentsize 56, e_phnum 2.
     img[52] = 64;
     img[54] = 56;
     img[56] = 2;
 
-    // PT_LOAD 1: the code page, R+X, offset 0, vaddr 0, one page,
-    // page-aligned. Field offsets: type 0, flags 4, offset 8, vaddr
-    // 16, paddr 24, filesz 32, memsz 40, align 48.
     img[64] = 1;
     img[68] = 5;
     img[96] = 0x00;
@@ -105,7 +66,6 @@ const fn build_image() -> [u8; IMAGE_PAGES] {
     img[112] = 0x00;
     img[113] = 0x10;
 
-    // PT_LOAD 2: the tick page, R only, offset and vaddr 0x1000.
     img[120] = 1;
     img[124] = 4;
     img[128] = 0x00;
@@ -119,9 +79,6 @@ const fn build_image() -> [u8; IMAGE_PAGES] {
     img[168] = 0x00;
     img[169] = 0x10;
 
-    // The blob: load sec and nsec off the tick page, store them into
-    // the caller's timespec, answer zero. rdi (the clock id) rides
-    // through unread - every clock here is the same tick counter.
     let code: [u8; 24] = [
         0x48,
         0x8b,
@@ -156,9 +113,6 @@ const fn build_image() -> [u8; IMAGE_PAGES] {
     img
 }
 
-/// Chooses the upper-half PML4 slot, fills the two frames, maps them
-/// user-readable into the kernel's own tables, once - every later
-/// space inherits the mapping in its upper-half copy.
 pub fn warm_up() {
     if VDSO_BASE.load(Ordering::Relaxed) != 0 {
         return;
@@ -170,9 +124,6 @@ pub fn warm_up() {
     let Ok(root) = phys_slice::<u64>(addr_of_frame(kernel_pml4), 512, hhdm) else {
         return;
     };
-    // The highest free upper-half slot. The slot right under the
-    // heap's stays empty: the walk-diagnosis check reads the missing
-    // PDPT there, its own fixture.
     let heap_slot = vmem::heap_base().map(|base| (base.as_u64() >> 39) & 0x1ff);
     let under_heap: Option<usize> = heap_slot
         .filter(|slot| *slot > 256)
@@ -190,8 +141,6 @@ pub fn warm_up() {
     let Some(slot) = slot else {
         return;
     };
-    // Sign-extend into the canonical upper half - a raw `slot << 39`
-    // leaves the top bits zero and dereferences GPF.
     let base = (slot as u64) << 39 | 0xffff_8000_0000_0000;
 
     let Some((code_frame, tick_frame)) = pmem::with_pmm(|bitmap, _, _| {
@@ -206,8 +155,6 @@ pub fn warm_up() {
         return;
     };
 
-    // The image goes into the code frame verbatim; the tick page
-    // starts zeroed with the magic and the hz stamped in.
     let Ok(code) = phys_slice_mut::<u8>(addr_of_frame(code_frame), IMAGE_PAGES, hhdm) else {
         return;
     };
@@ -220,8 +167,6 @@ pub fn warm_up() {
     tick[WORD_HZ as usize] = TICK_HZ;
 
     let mapped = vmem::with_mapper(|mapper| {
-        // User-readable, not writable: the pair updates ride the
-        // kernel's HHDM window.
         mapper
             .map_frame(VirtAddr::new(base), code_frame, Flags::USER)
             .and_then(|_| {
@@ -240,14 +185,10 @@ pub fn warm_up() {
     );
 }
 
-/// The base `AT_SYSINFO_EHDR` carries; zero before warm-up - a value
-/// of zero is how the vector says "no vDSO".
 pub fn base() -> u64 {
     VDSO_BASE.load(Ordering::Relaxed)
 }
 
-/// Republishes the tick as the `{ sec, nsec }` pair; the scheduler's
-/// tick is the only writer. Nothing to write before warm-up.
 pub fn publish(ticks: u64) {
     let frame = TICK_FRAME.load(Ordering::Relaxed);
     if frame == u64::MAX {
@@ -261,8 +202,6 @@ pub fn publish(ticks: u64) {
     page[WORD_NSEC as usize] = (ticks % TICK_HZ) * (1_000_000_000 / TICK_HZ);
 }
 
-/// The pair as user space sees it, through the same HHDM window the
-/// publisher uses. `None` before warm-up.
 pub fn tick_pair() -> Option<(u64, u64)> {
     let frame = TICK_FRAME.load(Ordering::Relaxed);
     if frame == u64::MAX {
@@ -279,16 +218,13 @@ mod tests {
 
     #[test]
     fn image_is_an_elf64_the_applet_can_parse() {
-        // Magic, class, data, version - what a parser checks first.
         assert_eq!(&IMAGE[0..4], b"\x7fELF");
         assert_eq!(IMAGE[4], 2);
         assert_eq!(IMAGE[5], 1);
-        // ET_DYN, x86-64.
         let e_type = u16::from_le_bytes(IMAGE[16..18].try_into().unwrap());
         let e_machine = u16::from_le_bytes(IMAGE[18..20].try_into().unwrap());
         assert_eq!(e_type, 3);
         assert_eq!(e_machine, 0x3e);
-        // Entry at the blob, phdrs right behind the ehdr.
         let e_entry = u64::from_le_bytes(IMAGE[24..32].try_into().unwrap());
         assert_eq!(e_entry, ENTRY_OFF);
         assert_eq!(u64::from_le_bytes(IMAGE[32..40].try_into().unwrap()), 64);
@@ -298,18 +234,15 @@ mod tests {
 
     #[test]
     fn program_headers_cover_both_pages() {
-        // p_type PT_LOAD, p_flags: code R|X, tick R only.
         assert_eq!(u32::from_le_bytes(IMAGE[64..68].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(IMAGE[68..72].try_into().unwrap()), 5);
         assert_eq!(u32::from_le_bytes(IMAGE[120..124].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(IMAGE[124..128].try_into().unwrap()), 4);
-        // vaddr 0 and 0x1000: the tick page is page one of the image.
         assert_eq!(u64::from_le_bytes(IMAGE[80..88].try_into().unwrap()), 0);
         assert_eq!(
             u64::from_le_bytes(IMAGE[136..144].try_into().unwrap()),
             0x1000
         );
-        // filesz = memsz = one page on both, page alignment.
         assert_eq!(
             u64::from_le_bytes(IMAGE[96..104].try_into().unwrap()),
             0x1000
@@ -338,10 +271,6 @@ mod tests {
 
     #[test]
     fn blob_displacements_reach_the_tick_page() {
-        // mov rax, [rip+disp32] loads: rip plus the baked displacement
-        // must land exactly on the field - the invariant the first
-        // applet run proved matters, a twice-added page offset aimed
-        // the load past the tick page and the fault named it.
         let sec_disp = i32::from_le_bytes(
             IMAGE[ENTRY_OFF as usize + 3..ENTRY_OFF as usize + 7]
                 .try_into()
@@ -349,12 +278,10 @@ mod tests {
         );
         let sec_rip = ENTRY_OFF + 7;
         assert_eq!(sec_rip.wrapping_add(sec_disp as u64), SEC_AT);
-        // The second load sits after the first's 3-byte store.
         let nsec_at = ENTRY_OFF as usize + 10;
         let nsec_disp = i32::from_le_bytes(IMAGE[nsec_at + 3..nsec_at + 7].try_into().unwrap());
         let nsec_rip = ENTRY_OFF + 7 + 3 + 7;
         assert_eq!(nsec_rip.wrapping_add(nsec_disp as u64), NSEC_AT);
-        // And the blob ends in the answer and the return.
         assert_eq!(
             &IMAGE[ENTRY_OFF as usize + 20..ENTRY_OFF as usize + 24],
             &[0x31, 0xc0, 0xc3, 0]

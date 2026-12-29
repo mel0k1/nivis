@@ -1,5 +1,3 @@
-/* nivis-user: the first user program. A static ET_EXEC at the classic
- * base, no interpreter, no dynamic sections to keep alive. */
 OUTPUT_FORMAT(elf64-x86-64)
 ENTRY(_start)
 SECTIONS

@@ -1,34 +1,3 @@
-//! In-kernel test runner: the ktest scaffold of roadmap phase 1, grown
-//! by the phase 2 checks - physical allocators, the heap and paging -
-//! by the phase 3 checks: kernel threads and the preemptive tick - and
-//! by phase 4, part 1: a real Linux-ABI ELF loaded into ring 3 - and
-//! by phase 5, part 2: the ext2 disk behind the VFS mount table - and
-//! by phase 5, part 3: the dynamic pair, a PIE busybox and the musl
-//! ld.so it names, run straight off the disk - and by phase 5, part 4:
-//! procfs read through the real shell and signals delivered by default
-//! action, `kill` included - and by phase 6: the virtio pair, a DHCP
-//! lease, a ping and the busybox wget the network criterion asks for,
-//! then phase 7 adds the IPC ray's channels with rights and the net
-//! ray serving the same checks from ring 3 in the off-frame position,
-//! and phase 8 adds namespaces, chroot jails and the memory wall, the
-//! busybox container the isolation criterion asks for - and phase 10,
-//! part 1, the fetch panel: the sysinfo ABI call, the boot facts file
-//! under /proc, and the applet that replaced the boot banner.
-//!
-//! Booted through `boot/limine-ktest.conf`, whose kernel_cmdline contains
-//! "ktest". The runner executes every registered check, reports green or
-//! red over the serial journal and exits QEMU through the `isa-debug-exit`
-//! device, so CI gets a deterministic status: 33 green, 35 red.
-//!
-//! Allocator checks run against the live physical allocator and must
-//! leave it as they found it: every check that allocates hands the
-//! frames back, so the last check can compare against the boot baseline.
-//! Heap checks run through the global allocator and must leave the heap
-//! with zero live bytes; paging checks use the scratch page mapped at
-//! boot and allocate nothing at all. Scheduler checks spawn real kernel
-//! threads and join them; the tick keeps preempting everyone throughout,
-//! and the user check's process is preempted in ring 3 the same way.
-
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
@@ -46,11 +15,8 @@ use crate::banner::BootInfo;
 use crate::vfs::{self, FileType};
 use crate::{epoll, ext2, ipc, klog, net, ns, pmem, proc, ramfs, sched, user, vdso, vmem};
 
-/// The first user program, built by the kernel crate's build step and
-/// embedded here: a static Linux-ABI ELF the loader maps into ring 3.
 static USER_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nivis-user.elf"));
 
-/// One registered check: a name plus a predicate over the boot information.
 type Check = (&'static str, fn(&BootInfo) -> bool);
 
 const CHECKS: [Check; 93] = [
@@ -187,8 +153,6 @@ fn check_pmm_regions(info: &BootInfo) -> bool {
             ok = false;
             return;
         }
-        // Sanitize guarantees sorted, aligned, non-overlapping regions;
-        // the check verifies the guarantees hold on the real memory map.
         let mut previous_end = None;
         let mut total_frames = 0;
         for region in regions.iter() {
@@ -206,8 +170,6 @@ fn check_pmm_regions(info: &BootInfo) -> bool {
         if total_frames == 0 {
             ok = false;
         }
-        // The banner figure comes from the same memory map: the two
-        // counts must agree within a mebibyte of rounding.
         let usable_mib = total_frames * 4096 / (1024 * 1024);
         if usable_mib.abs_diff(info.usable_mib) > 1 {
             ok = false;
@@ -227,8 +189,6 @@ fn check_pmm_exact_once(_info: &BootInfo) -> bool {
                 Err(_) => return 0,
             }
         }
-        // Sorting collapses neighbours: a repeat frame shows up as an
-        // equal pair, so no frame was handed out twice.
         handed_out.sort_unstable();
         for pair in handed_out.windows(2) {
             if pair[0] == pair[1] {
@@ -247,7 +207,6 @@ fn check_pmm_exact_once(_info: &BootInfo) -> bool {
     if count != FRAMES {
         return false;
     }
-    // Hand everything back: later checks expect a clean allocator.
     pmem::with_pmm(|bitmap, _, _| {
         for frame in handed_out.iter() {
             if bitmap.free_frame(*frame).is_err() {
@@ -265,7 +224,6 @@ fn check_pmm_free_reuse(_info: &BootInfo) -> bool {
         ok = (|| {
             let first = bitmap.alloc_frame().ok()?;
             bitmap.free_frame(first).ok()?;
-            // First-fit hands the lowest free frame: the same one again.
             if bitmap.alloc_frame().ok()? != first {
                 return None;
             }
@@ -276,7 +234,6 @@ fn check_pmm_free_reuse(_info: &BootInfo) -> bool {
             if bitmap.alloc_contiguous(16).ok()? != run {
                 return None;
             }
-            // Leave nothing behind.
             bitmap.free_frame(first).ok()?;
             for offset in 0..16 {
                 bitmap.free_frame(run + offset).ok()?;
@@ -301,11 +258,9 @@ fn check_pmm_reserved_excluded(_info: &BootInfo) -> bool {
                 Ok(frame) => {
                     *slot = frame;
                     if reservations.contains_frame(frame) {
-                        // A reserved frame escaped into circulation.
                         ok = false;
                     }
                     if !regions.contains_frame(frame) {
-                        // A hole frame escaped into circulation.
                         ok = false;
                     }
                 }
@@ -332,14 +287,12 @@ fn check_pmm_double_free(_info: &BootInfo) -> bool {
             return false;
         }
         let free_count = bitmap.free_count();
-        // The second free is rejected and leaves the count untouched.
         if bitmap.free_frame(frame) != Err(PmmError::DoubleFree) {
             return false;
         }
         if bitmap.free_count() != free_count {
             return false;
         }
-        // Frames the bitmap never managed are rejected too.
         bitmap.free_frame(u64::MAX) == Err(PmmError::NotManaged)
     })
     .unwrap_or(false)
@@ -349,13 +302,10 @@ fn check_pmm_no_leak(_info: &BootInfo) -> bool {
     let Some(baseline) = pmem::baseline_free() else {
         return false;
     };
-    // Every check before this one handed its frames back, so the count
-    // must match the moment right after boot.
     pmem::with_pmm(|bitmap, _, _| bitmap.free_count() == baseline).unwrap_or(false)
 }
 
 fn check_heap_box_vec(_info: &BootInfo) -> bool {
-    // Box, Vec and String through the global allocator, contents intact.
     let mut boxed = Box::new([0u8; 64]);
     for (index, byte) in boxed.iter_mut().enumerate() {
         *byte = (index * 7) as u8;
@@ -383,8 +333,6 @@ fn check_heap_box_vec(_info: &BootInfo) -> bool {
 }
 
 fn check_heap_storm(_info: &BootInfo) -> bool {
-    // A few hundred live blocks of varying size, freed in mixed order:
-    // contents must survive, and so must the allocator's bookkeeping.
     const BLOCKS: usize = 512;
     let mut seed = 0x2545_f491_4f6c_dd1d_u64;
     let mut blocks: Vec<Vec<u8>> = Vec::with_capacity(BLOCKS);
@@ -400,7 +348,6 @@ fn check_heap_storm(_info: &BootInfo) -> bool {
         blocks.push(block);
     }
 
-    // Free every second block first, then verify the survivors.
     let mut survivors = Vec::new();
     for (index, block) in blocks.into_iter().enumerate() {
         if index % 2 == 0 {
@@ -416,13 +363,9 @@ fn check_heap_storm(_info: &BootInfo) -> bool {
 }
 
 fn check_heap_no_leak(_info: &BootInfo) -> bool {
-    // Everything the earlier checks allocated is back: the heap sits
-    // exactly at its boot baseline - the one permanent resident, the
-    // scheduler task table, was reserved before the baseline was taken.
     heap_at_baseline()
 }
 
-/// True when the heap counters match the state captured at boot.
 fn heap_at_baseline() -> bool {
     let (Some(used), Some(allocated), Some(free), Some(capacity)) = (
         vmem::heap_used(),
@@ -446,9 +389,6 @@ fn heap_at_baseline() -> bool {
         && capacity as u64 == base_capacity
 }
 
-/// Heap counters right after boot, before any check ran. The scheduler
-/// task table is part of that baseline: it is permanent kernel
-/// infrastructure, reserved up front so later spawns never reallocate.
 static HEAP_BASE_USED: AtomicU64 = AtomicU64::new(u64::MAX);
 static HEAP_BASE_ALLOCATED: AtomicU64 = AtomicU64::new(u64::MAX);
 static HEAP_BASE_FREE: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -475,9 +415,6 @@ fn heap_baseline_capacity() -> Option<u64> {
 }
 
 fn check_paging_map_translate(info: &BootInfo) -> bool {
-    // Write through the HHDM into the scratch frame, read back through
-    // the mapping: the same bytes must come out the other side, and the
-    // walk must name the scratch frame as the translation.
     let (Some(frame), Some(virt)) = (vmem::scratch_frame(), vmem::scratch_virt()) else {
         return false;
     };
@@ -510,7 +447,6 @@ fn check_paging_map_translate(info: &BootInfo) -> bool {
 }
 
 fn check_paging_double_map(_info: &BootInfo) -> bool {
-    // Mapping over a live translation is refused, not silently aliased.
     let (Some(frame), Some(virt)) = (vmem::scratch_frame(), vmem::scratch_virt()) else {
         return false;
     };
@@ -521,7 +457,6 @@ fn check_paging_double_map(_info: &BootInfo) -> bool {
 }
 
 fn check_paging_fault_decode(_info: &BootInfo) -> bool {
-    // The error code the CPU pushes decodes into the documented fields.
     let not_present_read = FaultCode::new(0b0_0000);
     let write_user_violation = FaultCode::new(0b0_0111);
     !not_present_read.protection_violation()
@@ -535,9 +470,6 @@ fn check_paging_fault_decode(_info: &BootInfo) -> bool {
 }
 
 fn check_paging_walk_diagnosis(_info: &BootInfo) -> bool {
-    // The walk reports exactly where it stops: half a gibibyte above the
-    // heap the PD is missing, a slot below the heap's own nothing is
-    // mapped at all.
     let Some(base) = vmem::heap_base() else {
         return false;
     };
@@ -551,14 +483,10 @@ fn check_paging_walk_diagnosis(_info: &BootInfo) -> bool {
             .unwrap_or(false)
 }
 
-// ---- phase 3: threads and the preemptive scheduler ----
 
-/// Spawned workers report success here, one slot per worker.
 static WORKER_OK: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 
 extern "C" fn verify_worker(slot: u64) {
-    // Heap work on a private stack: the pattern must survive every
-    // preemption the tick interleaves into it.
     let mut buffer = Vec::with_capacity(128);
     for index in 0..128u64 {
         buffer.push((slot << 32) | index);
@@ -582,8 +510,6 @@ fn check_sched_spawn_join(_info: &BootInfo) -> bool {
         && WORKER_OK.iter().all(|ok| ok.load(Ordering::Relaxed) == 1)
 }
 
-/// Busy counters: two threads that never yield, so only the timer can
-/// give them turns.
 static BUSY_COUNTS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static BUSY_UNTIL: AtomicU64 = AtomicU64::new(0);
 
@@ -596,7 +522,6 @@ extern "C" fn busy_counter(slot: u64) {
 }
 
 fn check_sched_preempt_counters(_info: &BootInfo) -> bool {
-    // Twenty ticks: two hundred milliseconds of forced interleaving.
     BUSY_COUNTS[0].store(0, Ordering::Relaxed);
     BUSY_COUNTS[1].store(0, Ordering::Relaxed);
     BUSY_UNTIL.store(sched::ticks() + 20, Ordering::Relaxed);
@@ -612,12 +537,8 @@ fn check_sched_preempt_counters(_info: &BootInfo) -> bool {
         && BUSY_COUNTS[1].load(Ordering::Relaxed) > 0
 }
 
-/// Strict turn-taking: a player acts only when the turn flag names it,
-/// then hands the turn on. Full round counts on both sides prove the
-/// handshake held through every preemption.
 static PING_TURN: AtomicU64 = AtomicU64::new(0);
 static PING_ROUNDS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
-/// Fifty rounds, two quanta each: about a second of alternating.
 const PING_TARGET: u64 = 50;
 
 extern "C" fn pingpong_player(slot: u64) {
@@ -645,7 +566,6 @@ fn check_sched_pingpong(_info: &BootInfo) -> bool {
             .all(|rounds| rounds.load(Ordering::Relaxed) == PING_TARGET)
 }
 
-/// A sleeper that must wake on the tick deadline, not before.
 static SLEPT_ENOUGH: AtomicBool = AtomicBool::new(false);
 static SLEEP_T0: AtomicU64 = AtomicU64::new(0);
 static SLEEP_T1: AtomicU64 = AtomicU64::new(0);
@@ -668,8 +588,6 @@ fn check_sched_sleep_wake(_info: &BootInfo) -> bool {
         && SLEEP_T1.load(Ordering::Relaxed) - SLEEP_T0.load(Ordering::Relaxed) >= SLEEP_SPAN
 }
 
-/// Stack-resident state across three forced yields: the pattern must
-/// come back intact after every switch away and back.
 static STACK_OK: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
 const STACK_PATTERN_LEN: usize = 512;
 
@@ -703,12 +621,6 @@ fn check_sched_stack_integrity(_info: &BootInfo) -> bool {
         && STACK_OK.iter().all(|ok| ok.load(Ordering::Relaxed) == 1)
 }
 
-/// Loads the embedded user program, raises it in ring 3 and joins it.
-///
-/// Green means: the ELF parsed and mapped, the task entered user mode,
-/// survived the tick preempting it there, answered its exit through the
-/// real `syscall` instruction with code 0 - and the kernel reaped its
-/// address space afterwards, which the closing no-leak check proves.
 fn check_user_elf_run(_info: &BootInfo) -> bool {
     let Ok(image) = user::load_elf("hello", USER_ELF) else {
         klog!("[ktest] user elf refused by the loader");
@@ -732,12 +644,6 @@ fn check_user_elf_run(_info: &BootInfo) -> bool {
     matches!(sched::join(id), Ok(0))
 }
 
-/// `execve` of bytes that are not an executable must answer ENOEXEC,
-/// never fault the kernel. Two shapes live here, the ones the loader
-/// once panicked on: a file too short to carry the ELF type word, and
-/// an honest-looking header whose `e_phoff` runs past the buffer, even
-/// by way of an integer wrap. Both go through the real `run_elf` path,
-/// so the refusal rides the same error the shell's exec reports.
 fn check_exec_nonelf(_info: &BootInfo) -> bool {
     const TINY: &[u8] = b"#!sh\n";
     let Ok(node) = vfs::resolve_or_create("/tmp/not-an-elf") else {
@@ -765,23 +671,12 @@ fn check_exec_nonelf(_info: &BootInfo) -> bool {
         return false;
     }
     let refused = run_elf("/tmp/lying-phoff", &["lying-phoff"]).is_err();
-    // The probes must not register as leaks: the files go home, the
-    // way every allocating check hands its bytes back.
     let tidied = vfs::unlink("/tmp/not-an-elf").is_ok() && vfs::unlink("/tmp/lying-phoff").is_ok();
     refused && tidied
 }
 
-// ---- phase 4, part 2: ramfs and the first real programs ----
 
-/// The motd the ISO carries; the read check compares against it.
 const MOTD: &str = "nivis ramfs: phase 4 part 2\n";
-/// Raises `argv` from the ELF at `path` through the VFS and joins it.
-///
-/// The registry entry is created before the task joins the rotation -
-/// the tick could schedule the child at once, and its first syscall
-/// would look up a fd table that must already exist. The ELF bytes
-/// come from whichever backend owns `path`: the ramfs for the boot
-/// busybox, the ext2 mount for the disk-fed check.
 fn run_elf(path: &'static str, argv: &[&str]) -> Result<i32, ()> {
     let bytes = vfs::read_file(path).ok_or(())?;
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -807,22 +702,16 @@ fn run_elf(path: &'static str, argv: &[&str]) -> Result<i32, ()> {
     sched::join(id).map_err(|_| ())
 }
 
-/// Raises `sh -c <script>` from the ramfs busybox and joins it.
 fn run_busybox(script: &str) -> Result<i32, ()> {
     run_elf("/bin/busybox", &["sh", "-c", script])
 }
 
-/// The ramfs carries the boot files: busybox is big enough to be the
-/// real binary, the motd is the small file the read check uses. Both
-/// come off the VFS dispatch now - the mount table sends every path
-/// to the ramfs mounted at the root.
 fn check_ramfs_populate(_info: &BootInfo) -> bool {
     let busybox = vfs::read_file("/bin/busybox").unwrap_or_default();
     let motd = vfs::read_file("/etc/motd").unwrap_or_default();
     busybox.len() > 1_000_000 && motd == MOTD.as_bytes()
 }
 
-/// The direct VFS path the syscalls wrap: dispatch, kind, read.
 fn check_ramfs_read(_info: &BootInfo) -> bool {
     let Ok(node) = vfs::resolve("/etc/motd") else {
         return false;
@@ -834,10 +723,7 @@ fn check_ramfs_read(_info: &BootInfo) -> bool {
     &buf[..got] == MOTD.as_bytes()
 }
 
-// ---- phase 5, part 1: the VFS ray and the mount table ----
 
-/// Names packed into a `linux_dirent64` record buffer, in order: the
-/// readdir check reads them back through the record chain.
 fn dirent_names(buf: &[u8]) -> Vec<&str> {
     let mut names = Vec::new();
     let mut at = 0;
@@ -855,10 +741,6 @@ fn dirent_names(buf: &[u8]) -> Vec<&str> {
     names
 }
 
-/// VFS dispatch over the root mount: kinds, sizes, inode identity and
-/// the symlink hop all come back through the trait handles, with no
-/// ramfs ids or globals in sight. `/bin/sh` resolves to the very node
-/// its target names.
 fn check_vfs_resolve(_info: &BootInfo) -> bool {
     let Ok(busybox) = vfs::resolve_follow("", "/bin/busybox") else {
         return false;
@@ -876,8 +758,6 @@ fn check_vfs_resolve(_info: &BootInfo) -> bool {
         && shell.ino() == busybox.ino()
 }
 
-/// Directory walking over the trait: one readdir scoop on `/bin`
-/// carries the busybox record and the `sh` link record, layout intact.
 fn check_vfs_readdir(_info: &BootInfo) -> bool {
     let Ok(dir) = vfs::resolve("/bin") else {
         return false;
@@ -893,9 +773,6 @@ fn check_vfs_readdir(_info: &BootInfo) -> bool {
     names.contains(&"busybox") && names.contains(&"sh")
 }
 
-/// The mount table: a second ramfs mounts at `/mnt`, a marker written
-/// into the mount shows through VFS paths while the root's own `/mnt`
-/// stays blind to it, and the unmount hands the covered tree back.
 fn check_vfs_mount_shadow(_info: &BootInfo) -> bool {
     if vfs::mount("/mnt", ramfs::RamFs::new()).is_err() {
         return false;
@@ -905,8 +782,6 @@ fn check_vfs_mount_shadow(_info: &BootInfo) -> bool {
         Ok(node) => {
             node.write_at(0, marker).is_ok_and(|n| n == marker.len())
                 && vfs::read_file("/mnt/marker.txt") == Some(marker.to_vec())
-                // The mount shadows the root: the marker is invisible
-                // from the root fs's own /mnt directory.
                 && vfs::mounted("").is_some_and(|root| root.lookup("mnt/marker.txt").is_err())
                 && vfs::unlink("/mnt/marker.txt").is_ok()
         }
@@ -915,15 +790,10 @@ fn check_vfs_mount_shadow(_info: &BootInfo) -> bool {
     if vfs::unmount("/mnt").is_err() {
         return false;
     }
-    // After the unmount the root's own, marker-less /mnt shows again.
     ok &= vfs::resolve("/mnt/marker.txt").is_err();
     ok
 }
 
-/// busybox rides the mount: `echo > /mnt/probe.txt` creates the file
-/// through the mounted backend (O_CREAT open, write), `cat` reads it
-/// back across the mount boundary, `ls` walks its directory through
-/// getdents64. Cleanup hands the heap back for the no-leak check.
 fn check_vfs_cross_mount(_info: &BootInfo) -> bool {
     if vfs::mount("/mnt", ramfs::RamFs::new()).is_err() {
         return false;
@@ -931,50 +801,33 @@ fn check_vfs_cross_mount(_info: &BootInfo) -> bool {
     let script = "echo nivis-vfs-marker > /mnt/probe.txt; cat /mnt/probe.txt";
     let io = matches!(run_busybox(script), Ok(0)) && klog::console_contains("nivis-vfs-marker");
     let listing = matches!(run_busybox("ls /mnt"), Ok(0)) && klog::console_contains("probe.txt");
-    // Unmount unconditionally - a leftover mount would skew the heap
-    // baseline the closing no-leak check compares against.
     let cleaned = vfs::unlink("/mnt/probe.txt").is_ok();
     let unmounted = vfs::unmount("/mnt").is_ok();
     io && listing && cleaned && unmounted
 }
 
-/// `echo` end to end: musl startup, the `sh -c` parse, NOFORK echo, the
-/// write/writev path and a clean exit - the marker proves the bytes.
 fn check_busybox_echo(_info: &BootInfo) -> bool {
     matches!(run_busybox("echo nivis-echo-marker"), Ok(0))
         && klog::console_contains("nivis-echo-marker")
 }
 
-/// `ls` reads the directory through getdents64 - and busybox runs it as
-/// a NOEXEC applet, so this check rides the fork/wait4 pair as well.
 fn check_busybox_ls(_info: &BootInfo) -> bool {
     matches!(run_busybox("ls /bin"), Ok(0)) && klog::console_contains("busybox")
 }
 
-/// A shell pipeline over the file syscalls: `echo > file` opens with
-/// O_CREAT|O_TRUNC and dup2's the fd, `cat` opens for reading and pulls
-/// `read` to EOF. The probe file goes away afterwards so the heap
-/// baseline check still sees the boot state.
 fn check_busybox_file_io(_info: &BootInfo) -> bool {
     let script = "echo nivis-fileio-marker > /tmp/probe.txt; cat /tmp/probe.txt";
     let ok = matches!(run_busybox(script), Ok(0)) && klog::console_contains("nivis-fileio-marker");
     vfs::unlink("/tmp/probe.txt").is_ok() && ok
 }
 
-// ---- phase 5, part 2: the ext2 disk behind the mount table ----
 
-/// The motd `mkext2.sh` writes into the ext2 image; the read check
-/// compares against it, the busybox cat check prints it.
 const EXT2_MOTD: &str = "nivis ext2: phase 5 part 2\n";
 
-/// The primary IDE drive answered the identify sequence at boot and
-/// reports a sane sector count for the fixture image.
 fn check_ata_identify(_info: &BootInfo) -> bool {
     nivis_core::frame::ata_drive().is_some_and(|drive| drive.sectors > 0)
 }
 
-/// The ext2 superblock parses, the mount lands at `/mnt`, and the
-/// backend refuses to pretend it is writable.
 fn check_ext2_mount(_info: &BootInfo) -> bool {
     let fs = match ext2::Ext2Fs::mount() {
         Ok(fs) => fs,
@@ -994,8 +847,6 @@ fn check_ext2_mount(_info: &BootInfo) -> bool {
     mounted && etc.is_ok_and(|kind| kind == FileType::Dir) && absent_err && ro_err
 }
 
-/// Directory walking over the ext2 backend: the root lists its real
-/// children, `.` and `..` riding along the way a Linux readdir does.
 fn check_ext2_readdir(_info: &BootInfo) -> bool {
     let Ok(dir) = vfs::resolve("/mnt") else {
         return false;
@@ -1015,10 +866,6 @@ fn check_ext2_readdir(_info: &BootInfo) -> bool {
         && cursor == names.len() as u64
 }
 
-/// File reads over the ext2 block tree: the motd byte-exact through
-/// the VFS, and the megabyte-scale busybox binary identical to its
-/// ramfs twin - every direct, singly- and doubly-indirect block lands
-/// where the tree says it should.
 fn check_ext2_read_file(_info: &BootInfo) -> bool {
     let Ok(node) = vfs::resolve("/mnt/etc/motd") else {
         return false;
@@ -1029,11 +876,6 @@ fn check_ext2_read_file(_info: &BootInfo) -> bool {
         && vfs::read_file("/mnt/bin/busybox") == vfs::read_file("/bin/busybox")
 }
 
-/// busybox lives on the mounted ext2: `cat` reads a file across the
-/// mount boundary, `ls` walks the ext2 root through getdents64, and
-/// the binary itself is exec'd *from the disk* - the ELF loader feeds
-/// on ext2 bytes. Unmount afterwards: the closing no-leak check wants
-/// the boot state back.
 fn check_busybox_ext2(_info: &BootInfo) -> bool {
     let cat =
         matches!(run_busybox("cat /mnt/etc/motd"), Ok(0)) && klog::console_contains("nivis ext2");
@@ -1049,29 +891,17 @@ fn check_busybox_ext2(_info: &BootInfo) -> bool {
     cat && listing && exec && unmounted
 }
 
-// ---- phase 11, part 1: pipes, sleeps, symlink targets ----
 
-/// `pipe2` and the shell: the marker rides a real pipeline - echo
-/// writes one end, cat reads the other, both through descriptors the
-/// shell wired itself.
 fn check_busybox_pipe(_info: &BootInfo) -> bool {
     matches!(run_busybox("echo nivis-pipe-marker | cat"), Ok(0))
         && klog::console_contains("nivis-pipe-marker")
 }
 
-/// The broken-pipe edge through a real producer: `yes` floods the pipe
-/// until `head` leaves the pipeline, and the SIGPIPE default action
-/// must stop the flood - not an EPIPE retry storm, not a hang.
 fn check_busybox_head_epipe(_info: &BootInfo) -> bool {
     matches!(run_busybox("yes nivis-epipe-marker | head -2"), Ok(0))
         && klog::console_contains("nivis-epipe-marker")
 }
 
-/// `readlink` from ring 3 over the ext2 fixture's libc symlink: the
-/// target must come back byte-exact, a regular file must refuse with
-/// EINVAL. The busybox build carries no readlink applet, so the
-/// fixture is the raw-syscall user binary - the shape that proves the
-/// kernel, not a library.
 fn check_readlink_ext2(_info: &BootInfo) -> bool {
     let Ok(fs) = ext2::Ext2Fs::mount() else {
         klog!("[ktest] readlink ext2 mount refused");
@@ -1106,12 +936,7 @@ fn check_readlink_ext2(_info: &BootInfo) -> bool {
     vfs::unmount("/mnt-readlink").is_ok() && joined
 }
 
-// ---- phase 11, part 3: dash, coreutils and rename ----
 
-/// `rename` from ring 3 with the ext2 fixture mounted: a created file
-/// moves within the root carrying its bytes, a missing source refuses
-/// ENOENT, a nonzero flag word refuses EINVAL, a move across the mount
-/// boundary refuses EXDEV, and the heap leaves the run clean.
 fn check_rename_calls(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         klog!("[ktest] rename ext2 mount refused");
@@ -1121,8 +946,6 @@ fn check_rename_calls(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && ok
 }
 
-/// dash, the real dynamic shell: variables, a redirect, `read` and the
-/// exit word - one script, every gate answered through the loader.
 fn check_dash_script(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1134,12 +957,6 @@ fn check_dash_script(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && ok
 }
 
-/// GNU coreutils off the disk: `cp` carries the ext2 motd into the
-/// ramfs, `mv` moves it by rename within one filesystem, `ls` sees the
-/// new name, and the bytes arrive identical.
-/// The smallest GNU coreutils binary: `env` exits 0 through the same
-/// dynamic path the bigger applets ride - one NEEDED, GNU toolchain
-/// shape, musl loader.
 fn check_coreutils_env(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1148,9 +965,6 @@ fn check_coreutils_env(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && matches!(run, Ok(0))
 }
 
-/// GNU `cp` off the disk: the ext2 motd carries into the ramfs
-/// byte-exact - the crypto/attr/acl libraries cp's DT_NEEDED names
-/// load off the same disk.
 fn check_coreutils_cp(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1162,8 +976,6 @@ fn check_coreutils_cp(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && copied
 }
 
-/// GNU `mv` off the disk: rename within one filesystem - the same
-/// renameat2 the ABI table names, exercised by the real binary.
 fn check_coreutils_mv(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1178,8 +990,6 @@ fn check_coreutils_mv(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && moved
 }
 
-/// GNU `ls` off the disk: the ramfs /tmp listing names the file this
-/// check leaves behind.
 fn check_coreutils_ls(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1191,9 +1001,6 @@ fn check_coreutils_ls(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && seen
 }
 
-/// busybox `sleep` through `nanosleep`: the tick clock must agree a
-/// whole second passed - the delta wraps the entire run, so 95 ticks
-/// leaves the spawn itself slack.
 fn check_busybox_sleep(_info: &BootInfo) -> bool {
     let before = sched::ticks();
     let out = run_busybox("sleep 1");
@@ -1201,23 +1008,11 @@ fn check_busybox_sleep(_info: &BootInfo) -> bool {
     matches!(out, Ok(0)) && elapsed >= 95
 }
 
-// ---- phase 5, part 3: dynamic linking off the disk ----
 
-/// The disk's dynamic binary, staged by `mkext2.sh`: the Alpine PIE
-/// busybox whose PT_INTERP names the musl loader under /lib.
 const DYN_BUSYBOX_PATH: &str = "/mnt/bin/busybox-dyn";
 const DYN_DASH_PATH: &str = "/mnt/bin/dash";
-/// The greeting the dynamic run must print for the transcript to prove.
 const DYN_GREETING: &str = "hi from dynamic nivis";
 
-/// Mounts the ext2 fixture twice: at `/mnt` for the binary, and at
-/// `/lib` - the absolute interpreter path the Alpine binary spells.
-/// The `/lib` mount serves the disk's root, so `mkext2.sh` stages the
-/// loader pair at the root as well; a real root carries them under
-/// `/lib`, and the mount stands in for that directory. Both mounts
-/// come off the same disk; independent readers of a read-only fs. A
-/// half-mount is rolled back, so a failing check never leaves `/mnt`
-/// behind for the next one to trip over.
 fn mount_ext2_dyn() -> bool {
     let Ok(disk) = ext2::Ext2Fs::mount() else {
         return false;
@@ -1236,17 +1031,10 @@ fn mount_ext2_dyn() -> bool {
     true
 }
 
-/// Unmounts both, unconditionally - the closing no-leak check compares
-/// baselines a leftover mount would skew.
 fn unmount_ext2_dyn() -> bool {
     vfs::unmount("/mnt").is_ok() && vfs::unmount("/lib").is_ok()
 }
 
-/// The disk's dynamic binary parses at the ELF level: ET_DYN, a
-/// PT_INTERP naming the mounted /lib loader, and a DT_NEEDED entry for
-/// the musl libc - walked through the string table the way ld.so does
-/// before anything is mapped. Self-contained on purpose: the previous
-/// check unmounts /mnt, so this one mounts the pair itself.
 fn check_elf_dynamic_parse(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1265,11 +1053,6 @@ fn check_elf_dynamic_parse(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && parsed
 }
 
-/// A kernel-side full load of the dynamic pair: the loader maps the PIE
-/// busybox at the image floor, reads the interpreter through the VFS
-/// and maps it at the top of the mmap region - the entry moves to
-/// ld.so, AT_BASE names its load address, the region top moves below
-/// it. Every frame is released again before the check returns.
 fn check_elf_interp_load(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1287,10 +1070,6 @@ fn check_elf_interp_load(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && loaded
 }
 
-/// The libc symlink: the image carries musl's own layout - the loader
-/// file plus `libc.musl-x86_64.so.1` pointing at it - and the ext2
-/// backend resolves the hop. Same inode, same bytes: the identity musl
-/// uses to recognize its own loader and never map libc twice.
 fn check_ext2_libc_symlink(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1314,10 +1093,6 @@ fn check_ext2_libc_symlink(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && ok
 }
 
-/// The criterion of the phase: a dynamically linked musl program runs
-/// to completion in ring 3 - ld.so relocates itself and libc, the
-/// applet prints its greeting through the real write syscall, and the
-/// transcript proves the bytes.
 fn check_busybox_dyn_greeting(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1327,9 +1102,6 @@ fn check_busybox_dyn_greeting(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && ok
 }
 
-/// The exit code crosses the dynamic boundary too: `false` exits 1 -
-/// libc startup, applet dispatch and the wait4 report all had to work
-/// for a nonzero status to arrive honest.
 fn check_busybox_dyn_exit_code(_info: &BootInfo) -> bool {
     if !mount_ext2_dyn() {
         return false;
@@ -1338,27 +1110,16 @@ fn check_busybox_dyn_exit_code(_info: &BootInfo) -> bool {
     unmount_ext2_dyn() && matches!(run, Ok(1))
 }
 
-// ---- phase 5, part 4: procfs and signals ----
 
-/// The criterion's first half: `ls` walks the procfs root through the
-/// real getdents64, and `self` - the one entry no live pid list can
-/// miss - lands in the transcript.
 fn check_procfs_ls_root(_info: &BootInfo) -> bool {
     matches!(run_busybox("ls /proc"), Ok(0)) && klog::console_contains("self")
 }
 
-/// `/proc/self/cmdline`: the shell's own argv, NUL-separated, printed
-/// raw. The reader is the fork-exec'd `cat`, so the bytes are its exec
-/// argv - `cat` NUL `/proc/self/cmdline` - and the path argument is
-/// readable in the output byte for byte.
 fn check_procfs_cmdline(_info: &BootInfo) -> bool {
     matches!(run_busybox("cat /proc/self/cmdline"), Ok(0))
         && klog::console_contains("/proc/self/cmdline")
 }
 
-/// `/proc/self/status`: the Linux columns, straight out of the
-/// registry and scheduler. `cat` prints them; the transcript proves
-/// the shape a real `ps` would grep.
 fn check_procfs_status(_info: &BootInfo) -> bool {
     matches!(run_busybox("cat /proc/self/status"), Ok(0))
         && klog::console_contains("Name:")
@@ -1367,9 +1128,6 @@ fn check_procfs_status(_info: &BootInfo) -> bool {
         && klog::console_contains("PPid:")
 }
 
-/// kill by default action: `yes` writes to a ramfs file until the
-/// SIGTERM lands, `wait` collects the death, and the shell maps the
-/// signal to 128+15 - the encoding every script checks for.
 fn check_signal_kill_term(_info: &BootInfo) -> bool {
     let ok = matches!(
         run_busybox(
@@ -1377,22 +1135,11 @@ fn check_signal_kill_term(_info: &BootInfo) -> bool {
         ),
         Ok(0)
     ) && klog::console_contains("died=143");
-    // The scratch file is test garbage: hand its node and buffer back
-    // before the closing no-leak check compares.
     let _ = vfs::unlink("/tmp/yes.out");
     ok
 }
 
-/// Same death, SIGKILL: pierces every mask, reports 128+9.
 fn check_signal_kill_nine(_info: &BootInfo) -> bool {
-    // The kill waits for the victim to be past its exec and visibly
-    // writing: a SIGKILL that lands while the child is parked inside
-    // its exec would abandon the load mid-way - the interrupted
-    // continuation's locals leak, and the closing heap check would
-    // find them. Once the file is non-empty the victim is in its
-    // write loop, ring 3, between syscalls - a clean death. The
-    // scratch file goes home with the check, the closing no-leak
-    // check watching.
     let ok = matches!(
         run_busybox(
             "yes >/tmp/yes9.out & p=$!; while [ ! -s /tmp/yes9.out ]; do :; done; kill -9 $p; wait $p; echo died=$?"
@@ -1403,10 +1150,6 @@ fn check_signal_kill_nine(_info: &BootInfo) -> bool {
     ok
 }
 
-/// The fault path: the static test binary with `segv` as argv[1]
-/// stores to the never-mapped zero page. The kernel answers SIGSEGV -
-/// no panic - and the wait word carries signal 11, the synchronous
-/// default action piercing every mask.
 fn check_signal_segv_fault(_info: &BootInfo) -> bool {
     let Ok(image) = user::load_elf_argv("hello", USER_ELF, &["hello", "segv"]) else {
         klog!("[ktest] user elf refused by the loader");
@@ -1434,22 +1177,13 @@ fn check_signal_segv_fault(_info: &BootInfo) -> bool {
         klog!("[ktest] user task refused by the scheduler");
         return false;
     }
-    // The boot task is the parent: wait4 sees the death the fault
-    // path reported - signal 11, not a code, not a panic.
     matches!(sched::wait4(id as i64), Ok((_, _, 11)))
 }
 
-// ---- phase 6: virtio drivers and TCP/IP ----
 
-/// The served motd the host HTTP server hands the wget check; the
-/// fetched copy must come back byte-exact through the VFS.
 const WGET_BODY: &str = "nivis net: phase 6 wget\n";
-/// Where the wget check stages its fetch; unlinked afterwards so the
-/// closing heap check finds every byte home.
 const WGET_PATH: &str = "/tmp/fetched";
 
-/// The virtio disk reads like the IDE twin: the same image through a
-/// DMA card and a PIO drive must agree byte for byte.
 fn check_virtio_blk_read(_info: &BootInfo) -> bool {
     let Some(sectors) = virtio_blk_sectors() else {
         klog!("[ktest] virtio-blk not probed");
@@ -1462,8 +1196,6 @@ fn check_virtio_blk_read(_info: &BootInfo) -> bool {
         );
         return false;
     }
-    // A burst from the middle of the image, past the metadata the
-    // mount checks already read: two devices, one truth.
     let (lba, count) = (16u64, 8usize);
     let mut via_virtio = vec![0u8; count * 512];
     let mut via_ata = vec![0u8; count * 512];
@@ -1478,8 +1210,6 @@ fn check_virtio_blk_read(_info: &BootInfo) -> bool {
     via_virtio == via_ata
 }
 
-/// ext2 mounts from the virtio disk: the same parser over a DMA
-/// backend, geometry sane, the root's /etc a real directory.
 fn check_ext2_virtio_mount(_info: &BootInfo) -> bool {
     let fs = match ext2::Ext2Fs::mount_backend(ext2::Backend::VirtioBlk) {
         Ok(fs) => fs,
@@ -1497,9 +1227,6 @@ fn check_ext2_virtio_mount(_info: &BootInfo) -> bool {
     sane && mounted && etc && unmounted
 }
 
-/// File reads over the virtio-backed ext2: the motd byte-exact and
-/// the whole busybox binary identical to its ramfs twin - the file
-/// inode path, block pointers and all, over DMA.
 fn check_ext2_virtio_read_file(_info: &BootInfo) -> bool {
     let Ok(fs) = ext2::Ext2Fs::mount_backend(ext2::Backend::VirtioBlk) else {
         return false;
@@ -1513,8 +1240,6 @@ fn check_ext2_virtio_read_file(_info: &BootInfo) -> bool {
     motd && binary && unmounted
 }
 
-/// The kernel's own DHCP exchange against slirp: discover, offer,
-/// request, ack, and a lease in the class slirp hands out.
 fn check_net_dhcp_lease(_info: &BootInfo) -> bool {
     if nivis_core::frame::virtio_net_mac().is_none() {
         klog!("[ktest] virtio-net not probed");
@@ -1533,8 +1258,6 @@ fn check_net_dhcp_lease(_info: &BootInfo) -> bool {
     }
 }
 
-/// ARP put the gateway in the cache: the lease implies routing, the
-/// gateway's MAC answers a request.
 fn check_net_arp_resolve(_info: &BootInfo) -> bool {
     let deadline = sched::ticks() + (5 * sched::TICK_HZ);
     let gateway = net::Ipv4([10, 0, 2, 2]);
@@ -1547,7 +1270,6 @@ fn check_net_arp_resolve(_info: &BootInfo) -> bool {
     }
 }
 
-/// ICMP echo to the gateway comes back: request, reply, checksums.
 fn check_net_icmp_echo(_info: &BootInfo) -> bool {
     let deadline = sched::ticks() + (5 * sched::TICK_HZ);
     match net::ping(net::Ipv4([10, 0, 2, 2]), deadline) {
@@ -1559,9 +1281,6 @@ fn check_net_icmp_echo(_info: &BootInfo) -> bool {
     }
 }
 
-/// The criterion of the phase, userland half: busybox wget fetches a
-/// file from the host HTTP server over the real socket ABI - socket,
-/// connect, write, read, close - and the bytes land byte-exact.
 fn check_net_busybox_wget(_info: &BootInfo) -> bool {
     let run = run_elf(
         "/bin/busybox",
@@ -1589,11 +1308,7 @@ fn check_net_busybox_wget(_info: &BootInfo) -> bool {
     fetched.as_deref() == Some(WGET_BODY.as_bytes()) && cleaned
 }
 
-// ---- phase 7: the ipc ray ----
 
-/// The ipc roundtrip's worker: blocks on the request channel,
-/// answers through the answer channel. The arg is the request
-/// channel id; the answer id rides the static below.
 extern "C" fn ipc_worker(arg: u64) {
     let request = arg;
     let answer = IPC_ANSWER.load(Ordering::Relaxed);
@@ -1610,11 +1325,6 @@ extern "C" fn ipc_worker(arg: u64) {
 static IPC_ANSWER: AtomicU64 = AtomicU64::new(0);
 static IPC_PONG: AtomicBool = AtomicBool::new(false);
 
-/// A channel round-trip across a real task boundary: the frame drops
-/// a message into one channel, a task blocked on it takes it and
-/// answers through the second channel - the FIFO, the blocking recv
-/// and the ownership table all working together, every byte handed
-/// back before the check ends.
 fn check_ipc_roundtrip(_info: &BootInfo) -> bool {
     let answer = ipc::create(sched::current_id());
     let request = ipc::create(sched::current_id());
@@ -1634,8 +1344,6 @@ fn check_ipc_roundtrip(_info: &BootInfo) -> bool {
     sent && joined && reply && IPC_PONG.load(Ordering::Relaxed)
 }
 
-/// The foreign task's verdict on the rights check, filed for the
-/// ktest to read.
 static IPC_FOREIGN_REFUSED: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn ipc_foreign(arg: u64) {
@@ -1645,10 +1353,6 @@ extern "C" fn ipc_foreign(arg: u64) {
     sched::yield_now();
 }
 
-/// The rights the frame checks before any channel operation: the
-/// owner passes, a foreign task - the worker above, a different task
-/// id by construction - is refused the exact predicate the syscalls
-/// enforce as EACCES.
 fn check_ipc_rights(_info: &BootInfo) -> bool {
     let channel = ipc::create(sched::current_id());
     let Ok(worker) = sched::spawn("ipc-foreign", ipc_foreign, channel) else {
@@ -1661,10 +1365,6 @@ fn check_ipc_rights(_info: &BootInfo) -> bool {
     joined && owner_ok && IPC_FOREIGN_REFUSED.load(Ordering::Relaxed)
 }
 
-/// The phase's thesis as a check: the position the build flag chose,
-/// the facade's routing and the netd binary on the ramfs all agree.
-/// The net checks above are the functional half - in the off-frame
-/// position every one of them rode the IPC channels.
 fn check_net_ray_position(_info: &BootInfo) -> bool {
     let expected = if cfg!(net_offframe) {
         Placement::OffFrame
@@ -1678,13 +1378,7 @@ fn check_net_ray_position(_info: &BootInfo) -> bool {
         && Ray::Memory.default_placement() == Placement::InFrame
 }
 
-// ---- phase 8: containers and isolation ----
 
-/// The jail the chroot checks run against: a private ramfs mounted at
-/// `/jail`, carrying its own busybox, its own applet link farm and an
-/// empty `/tmp` for the container's mount to land on. Absolute link
-/// targets on purpose - the chroot rule must keep them inside. Every
-/// byte goes home at unmount, the closing heap check watching.
 fn prepare_jail() -> bool {
     let fs = ramfs::RamFs::new();
     fs.create_symlink("/bin/sh", "/bin/busybox");
@@ -1706,9 +1400,6 @@ fn prepare_jail() -> bool {
     vfs::mkdir("/jail/tmp").is_ok()
 }
 
-/// Runs the embedded fixture with `argv[1]` as its mode, waits it out
-/// and answers whether it exited clean. The parent is the boot task,
-/// the wait4 shape every user check here uses.
 fn run_user_mode(mode: &'static str) -> bool {
     let Ok(image) = user::load_elf_argv("hello", USER_ELF, &["hello", mode]) else {
         klog!("[ktest] user elf refused by the loader");
@@ -1739,35 +1430,24 @@ fn run_user_mode(mode: &'static str) -> bool {
     matches!(sched::wait4(id as i64), Ok((_, 0, 0)))
 }
 
-/// A fresh pid namespace numbers its first member from 1 with a
-/// parent the namespace cannot see, and its second member from 2:
-/// `getpid`/`getppid` speak the local numbering, the wall holding.
 fn check_ns_pid(_info: &BootInfo) -> bool {
     run_user_mode("ns-pid")
         && klog::console_contains("nspid=1 ppid=0")
         && klog::console_contains("grand nspid=2 ppid=1")
 }
 
-/// The uts wall: renamed inside, read back through `uname` - and the
-/// boot's own hostname untouched by any of it.
 fn check_ns_uts(_info: &BootInfo) -> bool {
     run_user_mode("ns-uts")
         && klog::console_contains("host=cell")
         && ns::root().uts.hostname() == "nivis"
 }
 
-/// The mount wall: a tmpfs over `/tmp` inside the namespace, one file
-/// made on it - the file the root namespace's dispatch cannot see
-/// once the namespace and its overlay are gone.
 fn check_ns_mount(_info: &BootInfo) -> bool {
     run_user_mode("ns-mount")
         && klog::console_contains("tmp=inside")
         && vfs::resolve("/tmp/inside").is_err()
 }
 
-/// The chroot jail: `/etc/motd` gone from view, the jail's own `sh`
-/// link resolving - and the absolute target kept inside by the chroot
-/// rule, while the boot's real motd still reads from the outside.
 fn check_chroot_jail(_info: &BootInfo) -> bool {
     let jail_ready = prepare_jail();
     let inside_ok = jail_ready && run_user_mode("jail");
@@ -1779,12 +1459,6 @@ fn check_chroot_jail(_info: &BootInfo) -> bool {
     jail_ready && markers && outside_untouched
 }
 
-/// The criterion, whole: a busybox shell inside a container built
-/// from all three NEW* flags at once. The child chroots, mounts its
-/// own tmpfs over `/tmp`, renames its uts namespace, and `exec`s the
-/// shell - which prints `pid=1`, the namespace's hostname, and the
-/// file its private tmpfs holds. The root namespace sees none of it:
-/// no `/tmp/in` in the base table, no hostname drift.
 fn check_busybox_container(_info: &BootInfo) -> bool {
     let jail_ready = prepare_jail();
     let ran = jail_ready && run_user_mode("container");
@@ -1796,9 +1470,6 @@ fn check_busybox_container(_info: &BootInfo) -> bool {
     jail_ready && markers && walls_held
 }
 
-/// The memory wall: a one-megabyte `RLIMIT_AS`, then a break that
-/// keeps growing. The kernel answers the violation with SIGKILL -
-/// the wait word carries signal 9, the criterion's word.
 fn check_mem_limit(_info: &BootInfo) -> bool {
     let Ok(image) = user::load_elf_argv("hello", USER_ELF, &["hello", "limit"]) else {
         klog!("[ktest] user elf refused by the loader");
@@ -1829,24 +1500,17 @@ fn check_mem_limit(_info: &BootInfo) -> bool {
     matches!(sched::wait4(id as i64), Ok((_, _, 9)))
 }
 
-// ---- phase 10, part 2: NVMe, the disk real machines boot from ----
 
-/// The controller answered identify and reports a sane namespace size.
 fn check_nvme_identify(_info: &BootInfo) -> bool {
     nivis_core::frame::nvme_sectors().is_some_and(|sectors| sectors > 0)
 }
 
-/// Sector reads through the PRP path: the ext2 superblock's sector
-/// carries the magic at +56 (byte 1080 of the filesystem).
 fn check_nvme_read(_info: &BootInfo) -> bool {
     let mut sector = [0u8; 512];
     let read = nivis_core::frame::nvme_read_sectors(2, 1, &mut sector);
     read.is_ok() && u16::from_le_bytes([sector[56], sector[57]]) == 0xEF53
 }
 
-/// The ext2 backend mounts from the NVMe disk: the fixture's motd
-/// byte-exact through the VFS. Unmounted afterwards, the way the ATA
-/// check leaves its mount.
 fn check_ext2_nvme_mount(_info: &BootInfo) -> bool {
     let Ok(fs) = ext2::Ext2Fs::mount_backend(ext2::Backend::Nvme) else {
         klog!("[ktest] ext2-nvme superblock refused");
@@ -1862,25 +1526,17 @@ fn check_ext2_nvme_mount(_info: &BootInfo) -> bool {
     vfs::unmount("/mnt-nvme").is_ok() && motd && listing
 }
 
-// ---- phase 10, part 3: AHCI, the SATA controller real machines boot from ----
 
-/// The HBA answered IDENTIFY through its PRDT: a sane sector count
-/// means the DMA data landed in the staging page.
 fn check_ahci_identify(_info: &BootInfo) -> bool {
     nivis_core::frame::ahci_sectors().is_some_and(|sectors| sectors > 0)
 }
 
-/// Sector reads through the PRDT path: the ext2 superblock's sector
-/// carries the magic at +56 (byte 1080 of the filesystem).
 fn check_ahci_read(_info: &BootInfo) -> bool {
     let mut sector = [0u8; 512];
     let read = nivis_core::frame::ahci_read_sectors(2, 1, &mut sector);
     read.is_ok() && u16::from_le_bytes([sector[56], sector[57]]) == 0xEF53
 }
 
-/// The ext2 backend mounts from the AHCI disk: the fixture's motd
-/// byte-exact through the VFS. Unmounted afterwards, the way the NVMe
-/// check leaves its mount.
 fn check_ext2_ahci_mount(_info: &BootInfo) -> bool {
     let Ok(fs) = ext2::Ext2Fs::mount_backend(ext2::Backend::Ahci) else {
         klog!("[ktest] ext2-ahci superblock refused");
@@ -1896,12 +1552,7 @@ fn check_ext2_ahci_mount(_info: &BootInfo) -> bool {
     vfs::unmount("/mnt-ahci").is_ok() && motd && listing
 }
 
-// ---- phase 10, part 1: the fetch panel ----
 
-/// The `sysinfo` ABI call, driven by the real ring-3 fixture: the
-/// struct shape decoded user-side, the sanity gates (nonzero memory,
-/// a live process count, the byte unit) user-side too - the marker
-/// line only prints when every field read back sane.
 fn check_sysinfo(_info: &BootInfo) -> bool {
     let Ok(image) = user::load_elf_argv("nivis-user", USER_ELF, &["nivis-user", "sysinfo"]) else {
         return false;
@@ -1930,10 +1581,6 @@ fn check_sysinfo(_info: &BootInfo) -> bool {
         && klog::console_contains("uptime=")
 }
 
-/// The ring-3 pipe fixture: `pipe2`, `dup3` with CLOEXEC, a fork both
-/// ways, `nanosleep` and an absolute `clock_nanosleep` measured against
-/// the tick clock - the applet prints its markers only when every gate
-/// passed inside.
 fn check_user_pipe(_info: &BootInfo) -> bool {
     let Ok(image) = user::load_elf_argv("nivis-user", USER_ELF, &["nivis-user", "pipe"]) else {
         return false;
@@ -1962,17 +1609,10 @@ fn check_user_pipe(_info: &BootInfo) -> bool {
         && klog::console_contains("pipe-child-ok")
 }
 
-/// The ring-3 statx fixture: a file made, the BASIC_STATS report read
-/// field by field, the missing path and the bad flag word refused.
-/// The applet prints its marker only when every gate passed inside.
 fn check_statx(_info: &BootInfo) -> bool {
     run_user_mode("statx") && klog::console_contains("statx-ok")
 }
 
-/// The epoll instance machine, straight against the kernel object: an
-/// add reports through the wait with its cookie, a duplicate is
-/// EEXIST, a remove empties the answer, a second remove is ENOENT -
-/// all with a stand-in readiness word, no descriptors in the way.
 fn check_epoll_instance(_info: &BootInfo) -> bool {
     let instance = epoll::Instance::new();
     let mut out = [0u8; 4 * nivis_abi::syscall::epoll_::EVENT_SIZE];
@@ -1994,31 +1634,19 @@ fn check_epoll_instance(_info: &BootInfo) -> bool {
     added && waited && removed
 }
 
-/// The ring-3 epoll fixture: the trio over the console stdin - add,
-/// wait with the cookie round-tripped through the 16-byte image, the
-/// malformed controls refused, the tear-down leaving an empty wait.
 fn check_epoll_trio(_info: &BootInfo) -> bool {
     run_user_mode("epoll") && klog::console_contains("epoll-ok")
 }
 
-/// The vDSO image, straight against the kernel state: the pages
-/// mapped at a nonzero base, the tick pair already live - the timer
-/// has fired plenty of times by the time this check runs.
 fn check_vdso_image(_info: &BootInfo) -> bool {
     let live = vdso::tick_pair().map(|(sec, nsec)| sec > 0 || nsec > 0);
     vdso::base() != 0 && live.unwrap_or(false)
 }
 
-/// The ring-3 vDSO fixture: the vector parsed, the tiny ELF trusted
-/// by its own e_entry, the blob's answer inside a tick of the
-/// syscall's clock and never backwards.
 fn check_vdso_clock(_info: &BootInfo) -> bool {
     run_user_mode("vdso") && klog::console_contains("vdso-ok")
 }
 
-/// `/proc/bootinfo` carries the boot facts: the firmware the boot
-/// protocol named, the framebuffer, a `storage:` line per probed
-/// block device.
 fn check_procfs_bootinfo(info: &BootInfo) -> bool {
     let Some(bytes) = vfs::read_file("/proc/bootinfo") else {
         return false;
@@ -2030,13 +1658,7 @@ fn check_procfs_bootinfo(info: &BootInfo) -> bool {
         && text.contains("storage: ")
 }
 
-/// The fetch applet from the ramfs: the fastfetch-style panel with the
-/// bee, driven through the `fetch` name and the `banner` alias - the
-/// panel shows the OS string, the mascot art and the kernel-rendered
-/// storage lines.
 fn check_fetch_panel(_info: &BootInfo) -> bool {
-    // busybox cat over the same file: the syscall path's view of
-    // /proc/bootinfo, the control next to the applet's own read.
     let cat =
         matches!(run_busybox("cat /proc/bootinfo"), Ok(0)) && klog::console_contains("firmware: ");
     let fetch = cat
@@ -2045,21 +1667,11 @@ fn check_fetch_panel(_info: &BootInfo) -> bool {
         && klog::console_contains("storage: ");
     let alias =
         matches!(run_elf("/bin/banner", &["banner"]), Ok(0)) && klog::console_contains("Uptime: ");
-    // The bee: a braille fragment mid-art - the wing row's glyphs,
-    // printed through the color codes untouched. The fourth glyph is
-    // U+2852 (dots 1,3,7): the escape arithmetic cost one run to
-    // learn - U+28D2 is a different bee.
     fetch && alias && klog::console_contains("\u{28bc}\u{28ff}\u{28ff}\u{2852}")
 }
 
 fn check_sched_no_leak(_info: &BootInfo) -> bool {
-    // Quiesce first: a yield lands the sweep, and any remains whose
-    // release raced the last join land here. The comparison below is
-    // then against a settled machine, not a mid-teardown one.
     sched::yield_now();
-    // Every spawned thread joined and every stack swept: the heap is
-    // back at its boot baseline and the frame allocator untouched.
-    // A failure journals the actuals - the delta is the diagnosis.
     let heap_ok = heap_at_baseline();
     let frames_ok = matches!(
         (
@@ -2074,9 +1686,6 @@ fn check_sched_no_leak(_info: &BootInfo) -> bool {
             HEAP_BASE_USED.load(Ordering::Relaxed) as usize,
             HEAP_BASE_ALLOCATED.load(Ordering::Relaxed) as usize
         );
-        // The live-block histogram: which size class carries the stray
-        // block. Classes are block sizes 16/32/48/64/96/128/256/512/
-        // 1024/4096/other; the last number is the free-list length.
         if let Some((classes, free)) = vmem::heap_live_diagnosis() {
             klog!(
                 "[ktest] heap live blocks: 16:{} 32:{} 48:{} 64:{} 96:{} 128:{} 256:{} 512:{} 1024:{} 4096:{} other:{} free:{}",
@@ -2105,10 +1714,7 @@ fn check_sched_no_leak(_info: &BootInfo) -> bool {
     heap_ok && frames_ok
 }
 
-/// Runs every check and ends the machine with a deterministic status.
 pub fn run(info: &BootInfo) -> ! {
-    // Capture the heap baseline once the permanent residents (the
-    // scheduler task table) are in place and before any check runs.
     if let (Some(used), Some(allocated), Some(free), Some(capacity)) = (
         vmem::heap_used(),
         vmem::heap_allocated(),
@@ -2142,6 +1748,5 @@ pub fn run(info: &BootInfo) -> ! {
 
     let code = if passed == CHECKS.len() { 0x10 } else { 0x11 };
     qemu_exit(code);
-    // The isa-debug-exit device is missing, so QEMU kept running: stop here.
     halt()
 }

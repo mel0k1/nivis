@@ -1,21 +1,3 @@
-//! The frame: the trusted foundation of the kernel.
-//!
-//! Rules of the frame (see `docs/ARCHITECTURE.md`):
-//!
-//! 1. `unsafe` Rust is allowed only inside this module tree.
-//! 2. Every unsafe operation must be wrapped in a sound, safe API that
-//!    performs explicit checks at the boundary: address ranges, capabilities,
-//!    resource ownership.
-//! 3. The frame stays small: new features grow into rays, not here.
-//!
-//! Phase 1 hardware-facing modules: port I/O, serial console, CPU control,
-//! address newtypes and framebuffer drawing. Phase 2 adds the checked
-//! higher-half window over physical memory (`phys`) and the boot spinlock
-//! (`sync`). Phase 3 brings the interrupt machinery the scheduler runs
-//! on: the PIT tick (`pit`) behind the remapped PIC (`pic`). Phase 4
-//! opens the door to ring 3: the kernel's own descriptor tables (`gdt`)
-//! and the `syscall` entry (`syscall`).
-
 mod addr;
 mod ahci;
 mod ata;
@@ -61,15 +43,11 @@ pub use virtio::{
     set_klog as virtio_set_klog, DmaFrames as VirtioDma, VirtioError,
 };
 
-/// Result type for calls that cross the frame boundary.
 pub type FrameResult<T> = Result<T, FrameError>;
 
-/// Errors raised at the frame boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameError {
-    /// The feature is declared but has no implementation yet.
     NotImplemented,
-    /// Arguments failed a capability or range check.
     InvalidArgument,
 }
 

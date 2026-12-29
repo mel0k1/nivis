@@ -1,6 +1,4 @@
 #!/bin/sh
-# Downloads the pinned static busybox (musl, x86_64) the ISO ships in
-# /bin. Skips work when the tree is already in place.
 set -eu
 
 BUSYBOX_VERSION=1.35.0

@@ -1,12 +1,4 @@
 #!/bin/sh
-# The hypothesis-2 evidence run: boot the ktest guest, freeze it the
-# moment the AHCI bring-up prints its banner, and pull a full RAM dump
-# through the monitor (pmemsave 0 0x40000000 - one GiB, the whole
-# guest). The dump then answers where the HBA's DMA really landed.
-#
-# QEMU runs with its working directory inside scripts/ and takes the
-# dump by a bare filename: the 10.x monitor's expression parser eats
-# the slashes of an absolute path as division operators.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -42,7 +34,6 @@ serial = "/home/z/my-project/nivis/build/ahci-dump-serial.log"
 sock_path = "/home/z/my-project/nivis/build/ahci-dump-monitor.sock"
 deadline = time.time() + 120
 
-# Wait for the AHCI banner on the serial line.
 while time.time() < deadline:
     try:
         with open(serial, "rb") as f:
@@ -91,7 +82,6 @@ for _ in range(240):
     last = size
     time.sleep(0.5)
 if last == 0:
-    # Hex size refused? Try the decimal spelling before giving up.
     hmp("pmemsave 0 1073741824 ahci-ram.bin")
     for _ in range(240):
         size = os.path.getsize("ahci-ram.bin") if os.path.exists("ahci-ram.bin") else 0

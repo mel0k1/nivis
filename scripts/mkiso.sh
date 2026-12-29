@@ -1,6 +1,4 @@
 #!/bin/sh
-# Builds build/nivis.iso from the kernel binary Limine can boot.
-# Usage: mkiso.sh [release|debug] [path-to-limine-conf]
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -18,8 +16,6 @@ if [ ! -f "$KERNEL" ]; then
     exit 1
 fi
 
-# The userland the ISO ships: busybox goes to /bin, the motd to /etc -
-# both land in the ramfs as Limine modules at boot.
 "$ROOT/scripts/get-busybox.sh" >/dev/null
 
 rm -rf "$ISO_ROOT"

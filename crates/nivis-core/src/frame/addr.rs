@@ -1,58 +1,42 @@
-//! Address newtypes the frame carries instead of raw integers.
-//!
-//! A plain u64 cannot tell a physical address from a virtual one, and the
-//! two are easy to mix up during paging work. The newtypes turn that swap
-//! into a compile error and carry the few invariants phase 1 relies on.
-
 use core::fmt;
 
-/// Physical memory address, as seen by the hardware.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PhysAddr(u64);
 
-/// Virtual memory address, as seen by the CPU in long mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct VirtAddr(u64);
 
 impl PhysAddr {
-    /// Wraps a raw physical address.
     pub const fn new(addr: u64) -> Self {
         Self(addr)
     }
 
-    /// Raw value for hardware structures: page tables, memmap entries.
     pub const fn as_u64(self) -> u64 {
         self.0
     }
 
-    /// True when the address is aligned to `align`, a power of two.
     pub const fn is_aligned_to(self, align: u64) -> bool {
         self.0 & (align - 1) == 0
     }
 
-    /// Offset within a 4 KiB page.
     pub const fn page_offset(self) -> u64 {
         self.0 & 0xfff
     }
 }
 
 impl VirtAddr {
-    /// Wraps a raw virtual address.
     pub const fn new(addr: u64) -> Self {
         Self(addr)
     }
 
-    /// Raw value for CPU instructions and page table walks.
     pub const fn as_u64(self) -> u64 {
         self.0
     }
 
-    /// True when the address is aligned to `align`, a power of two.
     pub const fn is_aligned_to(self, align: u64) -> bool {
         self.0 & (align - 1) == 0
     }
 
-    /// Offset within a 4 KiB page.
     pub const fn page_offset(self) -> u64 {
         self.0 & 0xfff
     }
@@ -70,10 +54,6 @@ impl fmt::LowerHex for VirtAddr {
     }
 }
 
-/// Applies the higher-half direct map offset to a physical address.
-///
-/// The boot protocol maps every physical page at `phys + hhdm`; this is the
-/// single conversion point so the offset is never sprinkled over drivers.
 pub const fn phys_to_virt(phys: PhysAddr, hhdm_offset: u64) -> VirtAddr {
     VirtAddr(phys.as_u64() + hhdm_offset)
 }
@@ -100,8 +80,6 @@ mod tests {
 
     #[test]
     fn kinds_do_not_mix_implicitly() {
-        // Both wrap 42, but each keeps its own type and no From/Into exists
-        // between them: mixing them up is a compile error, not a runtime one.
         let phys = PhysAddr::new(42);
         let virt = VirtAddr::new(42);
         assert_eq!(phys, PhysAddr::new(42));
